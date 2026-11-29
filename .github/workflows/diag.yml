@@ -1,0 +1,68 @@
+name: diag
+
+# Temporary diagnostic workflow: prints exactly which test fails on Linux, with
+# full output, so the failure can be triaged without access to the archived logs
+# (the log download endpoint is unreachable from the maintainer's network).
+#
+# Delete this file once the CI failure is fixed.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.0"
+          cache: true
+
+      - name: Environment
+        run: |
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+          uname -a
+          nproc
+          free -m
+
+      - name: Test with full output
+        # `|| true` keeps the job alive so the summary step always runs.
+        run: |
+          set +e
+          go test ./... -count=1 -v > /tmp/test.log 2>&1
+          echo "exit=$?" >> /tmp/test.log
+          grep -E "^(--- FAIL|--- SKIP|FAIL|ok |exit=)" /tmp/test.log | head -80 || true
+
+      - name: Failure detail
+        if: always()
+        run: |
+          echo "===== FAILING TESTS AND THEIR CONTEXT ====="
+          grep -n -B2 -A25 "^--- FAIL" /tmp/test.log | head -300 || echo "(no --- FAIL lines)"
+
+      - name: Skips
+        if: always()
+        run: |
+          echo "===== SKIPPED TESTS ====="
+          grep -n -A3 "^--- SKIP" /tmp/test.log | head -100 || echo "(none)"
+
+      - name: Which package failed
+        if: always()
+        run: |
+          echo "===== PACKAGE RESULTS ====="
+          grep -E "^(ok|FAIL|---)" /tmp/test.log | grep -vE "PASS:" | head -40 || true
+
+      - name: Environment-sensitive probes
+        if: always()
+        run: |
+          echo "===== can the runner bind 25565? ====="
+          (command -v ss && ss -ltnp | head -5) || echo "no ss"
+          echo "===== is /proc/meminfo present? ====="
+          head -3 /proc/meminfo || echo "no meminfo"
+          echo "===== docker socket? ====="
+          ls -l /var/run/docker.sock 2>/dev/null || echo "no docker socket (expected)"
