@@ -83,6 +83,53 @@ jobs:
           go env CGO_ENABLED
           gcc --version | head -1
 
+      - name: Prove the race detector actually detects races
+        # A green `go test -race` proves nothing on its own: if -race were silently
+        # dropped, every test would still pass. So compile a program with a known
+        # data race in a throwaway module and assert the detector reports it. A
+        # missing "DATA RACE" means the detector is not active, and this step fails.
+        shell: bash
+        run: |
+          canary="$(mktemp -d)"
+          cd "$canary"
+          go mod init racecanary >/dev/null
+          cat > canary_test.go <<'EOF'
+          package racecanary
+
+          import (
+          	"sync"
+          	"testing"
+          )
+
+          // TestKnownRace increments a shared counter from two goroutines without
+          // synchronisation. Under -race this must be reported.
+          func TestKnownRace(t *testing.T) {
+          	var wg sync.WaitGroup
+          	counter := 0
+          	for i := 0; i < 2; i++ {
+          		wg.Add(1)
+          		go func() {
+          			defer wg.Done()
+          			for j := 0; j < 1000; j++ {
+          				counter++
+          			}
+          		}()
+          	}
+          	wg.Wait()
+          	_ = counter
+          }
+          EOF
+          set +e
+          go test -race ./... > "$canary/out.txt" 2>&1
+          set -e
+          if grep -q 'DATA RACE' "$canary/out.txt"; then
+            echo "race detector is active: a known data race was reported"
+          else
+            echo "::error::the race detector did not report a known data race, so -race is not active"
+            cat "$canary/out.txt"
+            exit 1
+          fi
+
       - name: go test -race
         # -count=1 defeats the result cache, so a changed binary is actually re-run
         # under the detector rather than reporting a cached pass.
