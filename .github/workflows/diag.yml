@@ -61,6 +61,14 @@ jobs:
             tail -40 /tmp/race.log 2>/dev/null || true
           fi
 
+          # The log archive endpoint is unreachable from the maintainer's network,
+          # so the numbers are also published as annotations, which are.
+          pass=$(grep -c '^--- PASS' /tmp/race.log || true)
+          fail=$(grep -c '^--- FAIL' /tmp/race.log || true)
+          skip=$(grep -c '^--- SKIP' /tmp/race.log || true)
+          races=$(grep -c 'WARNING: DATA RACE' /tmp/race.log || true)
+          echo "::notice title=RACE SUMMARY::exit=${rc} pass=${pass} fail=${fail} skip=${skip} data_races=${races}"
+
           exit $rc
 
       - name: Report failures and races as annotations
