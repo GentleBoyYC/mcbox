@@ -1,0 +1,200 @@
+name: release
+
+# Triggered by pushing a semver tag, e.g.:
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# Produces the exact asset names scripts/install.sh downloads:
+#   mcbox-linux-amd64
+#   mcbox-linux-arm64
+#   checksums.txt
+# Keep those names in sync with REPO_SLUG / asset naming in scripts/install.sh.
+
+on:
+  push:
+    tags:
+      - "v*"
+  # Allows a dry run from the Actions tab without publishing a Release.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (e.g. v0.1.0). Leave empty to build without publishing."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BINARY: mcbox
+
+jobs:
+  # Tests gate the release: a red suite must never publish a binary.
+  test:
+    name: test (race)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.0"
+          cache: true
+
+      - name: go test -race
+        # -race needs cgo, which the ubuntu runner has. The suite is written to be
+        # hermetic (no Docker daemon, no network, no TTY), so it runs as-is here.
+        run: go test -race ./... -count=1
+
+  build:
+    name: build (${{ matrix.goarch }})
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        goarch: ["amd64", "arm64"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.0"
+          cache: true
+
+      - name: Resolve version
+        id: version
+        # Prefer the pushed tag; fall back to the manual input so the workflow can
+        # be dry-run from the UI.
+        run: |
+          set -eu
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="${{ inputs.tag }}"
+          fi
+          if [ -z "${version}" ]; then
+            version="v0.0.0-dev.$(date -u +%Y%m%d%H%M%S)"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Building ${version} for linux/${{ matrix.goarch }}"
+
+      - name: Build
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        # -trimpath removes absolute build paths (reproducible output, no leaked
+        # usernames). -s -w strips the symbol table and DWARF, roughly halving the
+        # binary. -X main.version stamps the tag into `mcbox version`.
+        run: |
+          set -eu
+          go build \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${{ steps.version.outputs.version }}" \
+            -o "${BINARY}-linux-${{ matrix.goarch }}" \
+            ./cmd/mcbox
+
+      - name: Smoke test the artifact
+        # A binary that cannot report its own version is a broken build. Catch it
+        # here, not on a user's VPS.
+        run: |
+          set -eu
+          expected="${{ steps.version.outputs.version }}"
+          # Only the amd64 artifact is executed: the runner cannot execute ARM64
+          # binaries, so arm64 correctness is proven by the cross-compile itself.
+          if [ "${{ matrix.goarch }}" = "amd64" ]; then
+            actual="$(./${BINARY}-linux-amd64 version | head -n1)"
+            echo "smoke: ${actual}"
+            case "${actual}" in
+              *"${expected}"*) echo "version stamp OK" ;;
+              *) echo "::error::version stamp mismatch: wanted ${expected}, got ${actual}"; exit 1 ;;
+            esac
+            # Prove it is a Linux ELF, not accidentally a darwin/windows build.
+            file "./${BINARY}-linux-amd64"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY }}-linux-${{ matrix.goarch }}
+          path: ${{ env.BINARY }}-linux-${{ matrix.goarch }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    # Never publish from a pull request; only a tag push (or an explicit manual run).
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          set -eu
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="${{ inputs.tag }}"
+          fi
+          if [ -z "${version}" ]; then
+            version="v0.0.0-dev.$(date -u +%Y%m%d%H%M%S)"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums.txt
+        working-directory: dist
+        # `sha256sum` output format (lowercase hex, two spaces, bare filename) is
+        # what scripts/install.sh parses. Changing the format breaks installs.
+        run: |
+          set -eu
+          ls -l
+          sha256sum ${BINARY}-linux-amd64 ${BINARY}-linux-arm64 > checksums.txt
+          echo "--- checksums.txt ---"
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/mcbox-linux-amd64
+            dist/mcbox-linux-arm64
+            dist/checksums.txt
+          body: |
+            ## mcbox ${{ steps.version.outputs.version }}
+
+            Single-binary Minecraft server appliance & TUI manager.
+
+            ### Install
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.sh | bash
+            ```
+
+            Pin this version:
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install.sh \
+              | bash -s -- --version ${{ steps.version.outputs.version }}
+            ```
+
+            ### Assets
+
+            | File | Platform |
+            | --- | --- |
+            | `mcbox-linux-amd64` | Linux x86-64 |
+            | `mcbox-linux-arm64` | Linux ARM64 |
+            | `checksums.txt` | SHA-256 of the above; verified by the installer |

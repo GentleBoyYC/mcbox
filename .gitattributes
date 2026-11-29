@@ -1,0 +1,31 @@
+# Normalise line endings so a Windows checkout cannot corrupt a shell script.
+#
+# Without this, `core.autocrlf=true` (the Windows default) rewrites line endings
+# on commit. `scripts/install.sh` is then fetched by `curl … | bash` from the raw
+# URL with CRLF, and bash dies on the first line with:
+#     /usr/bin/env: 'bash\r': No such file or directory
+# The same applies to the workflow YAML, which GitHub parses on Linux.
+#
+# `text=auto` normalises everything to LF in the repository; the explicit
+# patterns below lock the files where a stray CR is fatal.
+
+* text=auto eol=lf
+
+*.sh            text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.go            text eol=lf
+*.md            text eol=lf
+go.mod          text eol=lf
+go.sum          text eol=lf
+LICENSE         text eol=lf
+.gitignore      text eol=lf
+.gitattributes  text eol=lf
+
+# Binary assets must never be touched.
+*.gif           binary
+*.png           binary
+*.jpg           binary
+*.ico           binary
+*.zip           binary
+*.tar.gz        binary

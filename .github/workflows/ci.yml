@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.23.0 is the exact version declared in go.mod. "stable" is included so
+        # a future toolchain breaking the build is caught here rather than by a
+        # user; fail-fast is off, so one red leg still shows whether the floor holds.
+        go: ["1.23.0", "stable"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+
+      - name: Verify the module is tidy
+        # Only on the pinned toolchain: a newer Go may legitimately want to record
+        # a different toolchain line, which would be a false failure for the floor.
+        if: matrix.go == '1.23.0'
+        run: go mod tidy -diff
+
+      - name: gofmt
+        # `gofmt -l` exits 0 even when it lists files, so the list itself is the
+        # assertion: any output means the check fails.
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::These files are not gofmt'd:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./... -count=1
+
+      - name: go build
+        run: go build ./...
+
+  cross-compile:
+    name: cross-compile (${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: ["amd64", "arm64"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.0"
+          cache: true
+
+      - name: Build for linux/${{ matrix.goarch }}
+        env:
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags="-s -w" -o /dev/null ./cmd/mcbox

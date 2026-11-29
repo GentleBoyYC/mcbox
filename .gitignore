@@ -1,0 +1,23 @@
+# Build artefacts
+/mcbox
+/mcbox.exe
+/dist/
+/build/
+*.test
+*.out
+
+# Local deployment data — never commit a world or a server jar
+/data/
+/docker-compose.yml
+
+# Coverage
+coverage.out
+coverage.html
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
