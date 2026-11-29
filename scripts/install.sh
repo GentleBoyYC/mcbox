@@ -515,9 +515,13 @@ download_release_binary() {
     downloader="$(choose_downloader)"
 
     # --dry-run must not touch the network, so an unresolved version is shown as
-    # a placeholder rather than looked up.
+    # an explicit placeholder rather than looked up. The placeholder is angle-
+    # bracketed so it is obvious the URL is not literal, and the note below spells
+    # out how to make it real (pass --version).
+    resolved_from_cli=0
     if [ -n "$requested_version" ]; then
         version="$requested_version"
+        resolved_from_cli=1
     elif [ "$dry_run" = "1" ]; then
         version="<latest>"
     else
@@ -537,6 +541,11 @@ download_release_binary() {
 
     if [ "$dry_run" = "1" ]; then
         say "  checksums: $checksums_url"
+        if [ "$resolved_from_cli" = "0" ]; then
+            say "  ${C_DIM}<latest> is a placeholder: a dry run does not query the"
+            say "  GitHub API. The real version is resolved at install time, or pass"
+            say "  --version vX.Y.Z to see the exact URL now.${C_RESET}"
+        fi
         say "  ${C_DIM}(dry run: nothing downloaded, nothing written)${C_RESET}"
         return 0
     fi
