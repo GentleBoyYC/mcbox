@@ -21,6 +21,9 @@ and verifies it against the release's `checksums.txt` before installing.
 # Pin a version (leading "v" is optional)
 curl -fsSL .../install.sh | bash -s -- --version v0.1.0
 
+# Mainland China: fetch through a GitHub proxy, fall back to GitHub direct
+curl -fsSL .../install.sh | bash -s -- --cn
+
 # From a checkout, using a local build — never downloads
 sudo ./scripts/install.sh --from-source
 
@@ -34,6 +37,8 @@ sudo ./scripts/install.sh --dry-run
 | Flag | Effect |
 | --- | --- |
 | `--version VER` | Install that release tag instead of the latest |
+| `--cn` | Try GitHub proxy mirrors before GitHub direct (for mainland China) |
+| `--no-cn` | Never use a mirror, even if the timezone suggests China |
 | `--from-source` | Never download; require a local `./mcbox`, `./dist/mcbox` or `./build/mcbox` |
 | `--release-base-url URL` | Override the release host (same as `MCBOX_RELEASE_BASE_URL`) |
 | `--binary PATH` | Install an explicit local file |
@@ -41,6 +46,21 @@ sudo ./scripts/install.sh --dry-run
 | `--uninstall-hook` | Remove the hook block, keep the binary |
 | `--uninstall` | Remove both |
 | `--dry-run` | Print what would happen, write nothing |
+
+### Mainland-China acceleration (`--cn`)
+
+`github.com/releases/download` is unreliable from a Chinese cloud node. With
+`--cn` the installer tries `gh-proxy.com`, `mirror.ghproxy.com` and `ghfast.top`
+in order, and falls back to GitHub directly when none of them serve the file.
+
+`MCBOX_CN=1` (or `0`) and `TZ=Asia/Shanghai` infer the mode; `--no-cn` overrides
+both. The resolved route is printed at the top of the run, so it is visible which
+path was taken.
+
+**The checksum gate is not bypassed.** `checksums.txt` is still fetched and the
+downloaded bytes are still hashed against it; a mirror that serves different
+content is rejected exactly like a corrupted download. The mirrors are a
+transport detail, not a trust decision.
 
 ### Download verification
 
@@ -75,21 +95,36 @@ It satisfies the guardrails in `CLAUDE.md` §4:
    *before* mcbox starts (so any child shell inherits it and skips the block),
    and mcbox runs in the foreground of the login shell, so `~/.bashrc` is not
    re-sourced when it exits. Pressing `Q` returns to a normal prompt.
-5. **Never breaks automation** — the hook is guarded by
-   `[[ $- == *i* ]] && [[ -n "$SSH_CONNECTION" ]]`. `scp`, `rsync` and
-   `ssh host 'cmd'` get a non-interactive shell where `$-` has no `i`, so they
-   are unaffected. This is the single most important guard in the block.
+5. **Never breaks automation** — the hook is guarded by `[[ $- == *i* ]].` `scp`,
+   `rsync` and `ssh host 'cmd'` get a non-interactive shell where `$-` has no `i`,
+   so they are unaffected. This is the single most important guard in the block.
+6. **Fires after `sudo -i`.** sudo's default `env_reset` drops `SSH_CONNECTION`,
+   so `ubuntu` → `sudo -i` used to land in a root shell where the hook never
+   triggered. `SUDO_USER` survives `env_reset`, and a bounded parent-process walk
+   covers `su -` on top of an SSH login (where both variables are gone). Set
+   `MCBOX_NO_PS_CHECK=1` to skip the process walk.
 
 ### What the hook looks like
 
 ```bash
 # >>> mcbox ssh takeover >>>
-if [[ $- == *i* ]] && [[ -n "${SSH_CONNECTION:-}" ]]; then
-  if [[ "${MCBOX_DISABLE:-0}" != "1" && ! -e "${HOME}/.mcbox/disabled" ]]; then
-    if [[ "${MCBOX_LAUNCHED:-0}" != "1" ]]; then
-      export MCBOX_LAUNCHED=1
-      command -v mcbox >/dev/null 2>&1 && mcbox
-      unset MCBOX_LAUNCHED
+if [[ $- == *i* ]]; then
+  _mcbox_is_ssh=0
+  if [[ -n "${SSH_CONNECTION:-}" || -n "${SSH_TTY:-}" ]]; then
+    _mcbox_is_ssh=1
+  elif [[ -n "${SUDO_USER:-}" ]]; then
+    _mcbox_is_ssh=1          # sudo -i: SSH_CONNECTION is gone, SUDO_USER is not
+  elif [[ "${MCBOX_NO_PS_CHECK:-0}" != "1" ]]; then
+    # bounded walk up the parent chain looking for sshd (covers `su -`)
+    ...
+  fi
+  if [[ "${_mcbox_is_ssh:-0}" == "1" ]]; then
+    if [[ "${MCBOX_DISABLE:-0}" != "1" && ! -e "${HOME}/.mcbox/disabled" ]]; then
+      if [[ "${MCBOX_LAUNCHED:-0}" != "1" ]]; then
+        export MCBOX_LAUNCHED=1
+        command -v mcbox >/dev/null 2>&1 && mcbox
+        unset MCBOX_LAUNCHED
+      fi
     fi
   fi
 fi
@@ -108,6 +143,11 @@ non-interactive shell, `MCBOX_DISABLE=1`, and `~/.mcbox/disabled` each launch ze
 times; uninstall removes the block while preserving the operator's own config;
 uninstall is itself idempotent.
 
+The v0.1.1 hook was additionally exercised with `bash --rcfile … -i` against:
+`SUDO_USER` only (the `sudo -i` shape), `SSH_CONNECTION`, `SSH_TTY`, none of them,
+and a non-interactive shell with `SSH_CONNECTION` set. It launched exactly once in
+the first three and zero times in the last two.
+
 The download path was exercised end-to-end against a local release tree standing
 in for GitHub: a correct checksum installs byte-identical content; a mismatched
 checksum is rejected with nothing left on disk; a missing `checksums.txt` refuses
@@ -115,9 +155,15 @@ to install; `--version 0.1.0` normalises to `v0.1.0`; `--from-source` bypasses t
 network; and the piped `curl | bash` form reaches platform detection and prints a
 re-runnable `sudo bash install.sh …` command.
 
+The `--cn` route selection was asserted for all seven combinations of
+`--cn`/`--no-cn`/`MCBOX_CN`/`TZ`, and a `--cn` install against a base URL the
+mirrors cannot serve still completed through the direct path with the checksum
+verified.
+
 **Not verified:** an actual root install into `/usr/local/bin` on a live Linux
-host, real downloads from `github.com` (this environment is offline), the live
-GitHub API/redirect version lookup, and ARM hardware.
+host, real downloads from `github.com` or a real GitHub proxy (this environment
+has no route to either), the live GitHub API/redirect version lookup, and ARM
+hardware.
 
 ### A note on `running_from_stdin`
 
