@@ -604,6 +604,27 @@ func NewPluginClient(mirrorURL string) *PluginClient {
 	}
 }
 
+// NewPluginClientWithBase builds a client for an explicit API base, falling back
+// to the official host when the base is blank.
+//
+// It exists so the UI layer can pass a mirror base (including a mainland-China
+// one) without this package importing core: infra takes plain strings, and the
+// policy about *which* base to use stays in core. That is the one-way dependency
+// rule applied to configuration.
+func NewPluginClientWithBase(baseURL string) *PluginClient {
+	return NewPluginClient(baseURL)
+}
+
+// NewPaperVersionClientWithBase builds a Fill v3 client for an explicit API base,
+// falling back to the official host when the base is blank.
+func NewPaperVersionClientWithBase(baseURL string) *PaperVersionClient {
+	c := NewPaperVersionClient()
+	if trimmed := strings.TrimSpace(baseURL); trimmed != "" {
+		c.BaseURL = strings.TrimRight(trimmed, "/")
+	}
+	return c
+}
+
 // Search queries Modrinth for plugins.
 //
 // It GETs BaseURL + "/search" with the query, a JSON facets filter, a limit and

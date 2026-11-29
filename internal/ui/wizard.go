@@ -100,6 +100,18 @@ type WizardOptions struct {
 	// MirrorURL overrides the Modrinth API base URL (mirror acceleration).
 	// Empty means core.DefaultMirrorURL.
 	MirrorURL string
+	// CNMirror, when Enabled, switches on the mainland-China network adaptations:
+	// a Docker Hub registry prefix for the base image and mirror API bases.
+	//
+	// It is a value rather than a bool so the wizard can also accept a custom
+	// registry prefix and a custom Modrinth host, and so tests can drive the
+	// decision without a network. The wizard offers it as an optional step; the
+	// CLI can force it with --cn.
+	CNMirror core.CNMirror
+	// SkipCNPrompt suppresses the CN question, which the CLI does when --cn or
+	// --no-cn was given explicitly: asking a question whose answer is already
+	// decided is how a wizard feels broken.
+	SkipCNPrompt bool
 	// Stdin/Stdout allow tests and alternate front-ends to inject their own
 	// streams; nil means os.Stdin/os.Stdout.
 	Stdin  io.Reader
@@ -157,10 +169,140 @@ func RunWizard(ctx context.Context, opts WizardOptions) (*WizardResult, error) {
 	if err := steps.askFeatures(ctx); err != nil {
 		return nil, err
 	}
+	if err := steps.askNetwork(ctx); err != nil {
+		return nil, err
+	}
 	if err := steps.askWorld(ctx); err != nil {
 		return nil, err
 	}
 	return steps.deploy(ctx)
+}
+
+// -----------------------------------------------------------------------------
+// Step 3b: mainland-China network acceleration
+// -----------------------------------------------------------------------------
+
+// cnOption is one choice on the network step.
+type cnOption struct {
+	// Key is the stable identifier used by the option list and the tests.
+	Key string
+	// Label is what the operator reads.
+	Label string
+}
+
+// cnOptionEnabled / cnOptionDisabled are the two stable keys.
+const (
+	cnOptionEnabled  = "cn"
+	cnOptionDisabled = "international"
+)
+
+// cnOptions returns the choices for the network step.
+//
+// Only two: this is a yes/no question about which side of the Great Firewall the
+// Docker registry and the plugin APIs are on, and a third "maybe" option would
+// just move the decision back to the operator without any more information.
+func cnOptions() []cnOption {
+	return []cnOption{
+		{
+			Key:   cnOptionEnabled,
+			Label: "China network — use a Docker Hub mirror and CN plugin mirrors (adds " + core.DefaultCNImagePrefix + "/ to the image)",
+		},
+		{
+			Key:   cnOptionDisabled,
+			Label: "International — pull from Docker Hub and the canonical APIs directly",
+		},
+	}
+}
+
+// defaultCNOption picks the pre-selected answer from the environment.
+//
+// It only ever *suggests*: the operator still confirms, because an operator in
+// Shanghai against an international registry should be able to say no, and one in
+// Frankfurt behind a corporate mirror should be able to say yes.
+func defaultCNOption(tz string, envCN string) string {
+	switch strings.TrimSpace(strings.ToLower(envCN)) {
+	case "1", "true", "yes", "on":
+		return cnOptionEnabled
+	case "0", "false", "no", "off":
+		return cnOptionDisabled
+	}
+	if core.DetectCNByTimezone(tz) {
+		return cnOptionEnabled
+	}
+	return cnOptionDisabled
+}
+
+// cnMirrorFor turns the selected option into the CNMirror value the rest of the
+// program consumes.
+func cnMirrorFor(option string) core.CNMirror {
+	if strings.TrimSpace(option) == cnOptionEnabled {
+		return core.CNMirror{Enabled: true}
+	}
+	return core.CNMirror{Enabled: false}
+}
+
+// askNetwork asks whether to enable mainland-China acceleration.
+//
+// It is skipped entirely when the caller already decided (the CLI's --cn/--no-cn),
+// because asking a question whose answer is fixed is what makes a wizard feel
+// broken.
+func (s *wizardSteps) askNetwork(ctx context.Context) error {
+	if s.opts.SkipCNPrompt {
+		s.answers.Config = s.answers.Config.ApplyCNMirror(s.opts.CNMirror)
+		s.sayCNChoice(s.opts.CNMirror.Enabled)
+		return nil
+	}
+
+	suggestion := cnOptionDisabled
+	if s.opts.CNMirror.Enabled {
+		suggestion = cnOptionEnabled
+	} else {
+		suggestion = defaultCNOption(os.Getenv("TZ"), os.Getenv("MCBOX_CN"))
+	}
+
+	choice := suggestion
+	form := huh.NewForm(huh.NewGroup(
+		huh.NewNote().
+			Title("Network").
+			Description("Where mcbox should pull the server image and the plugin list from.\nIf you are on a mainland-China cloud node, the mirror avoids multi-minute Docker Hub stalls."),
+		huh.NewSelect[string]().
+			Title("Download source").
+			Options(cnHuhOptions()...).
+			Value(&choice),
+	)).WithShowHelp(true)
+
+	if err := s.runForm(ctx, form); err != nil {
+		return err
+	}
+
+	mirror := cnMirrorFor(choice)
+	s.opts.CNMirror = mirror
+	s.answers.Config = s.answers.Config.ApplyCNMirror(mirror)
+	s.sayCNChoice(mirror.Enabled)
+	return nil
+}
+
+// sayCNChoice reports the resolved network mode, which the deploy log then makes
+// verifiable against the compose file.
+func (s *wizardSteps) sayCNChoice(enabled bool) {
+	if enabled {
+		prefix := s.answers.Config.EffectiveImagePrefix()
+		fmt.Fprintln(s.out, Theme.Subtitle.Render(GlyphDot+" network: China acceleration on "+
+			GlyphDot+" image from "+prefix))
+		return
+	}
+	fmt.Fprintln(s.out, Theme.Subtitle.Render(GlyphDot+" network: international "+
+		GlyphDot+" image from Docker Hub"))
+}
+
+// cnHuhOptions converts cnOptions into huh options.
+func cnHuhOptions() []huh.Option[string] {
+	opts := cnOptions()
+	out := make([]huh.Option[string], 0, len(opts))
+	for _, o := range opts {
+		out = append(out, huh.NewOption(o.Label, o.Key))
+	}
+	return out
 }
 
 // -----------------------------------------------------------------------------
@@ -550,10 +692,10 @@ type featureOption struct {
 // off would require editing the generator, and pretending in the UI that it is
 // switchable would be a lie.
 var allFeatures = []featureOption{
-	{Key: FeatureOnlineMode, Label: "online-mode  require Mojang authentication (正版验证)"},
-	{Key: FeatureWhitelist, Label: "whitelist    only approved players may join (白名单保护)"},
-	{Key: FeatureGeyser, Label: "geyser       Bedrock clients can join too (基岩版互通, needs Paper/Purpur)", NeedsPluginCore: true},
-	{Key: FeatureAikar, Label: "aikar        anti-lag JVM flags (生电防卡服优化) — always on, shown for confirmation", Informational: true},
+	{Key: FeatureOnlineMode, Label: "online-mode  require Mojang authentication (blocks cracked clients)"},
+	{Key: FeatureWhitelist, Label: "whitelist    only approved players may join"},
+	{Key: FeatureGeyser, Label: "geyser       Bedrock clients can join too (needs Paper or Purpur)", NeedsPluginCore: true},
+	{Key: FeatureAikar, Label: "aikar        anti-lag JVM flags — always on, shown for confirmation", Informational: true},
 }
 
 // defaultFeatures returns the features a fresh server starts with: Mojang
@@ -1193,8 +1335,8 @@ func (s *wizardSteps) askWorldSource(ctx context.Context, source *string) error 
 			Title("World").
 			Description(description).
 			Options(
-				huh.NewOption("Generate a fresh world (生成全新空白世界)", WorldSourceFresh),
-				huh.NewOption("Import a local .zip archive (导入本地存档)", WorldSourceImport),
+				huh.NewOption("Generate a fresh world", WorldSourceFresh),
+				huh.NewOption("Import a local .zip archive", WorldSourceImport),
 			).
 			Value(source),
 	)).WithShowHelp(true))

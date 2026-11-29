@@ -1329,7 +1329,7 @@ func (m *DashboardModel) View() string {
 		return m.viewTooSmall()
 	}
 
-	headerLines := strings.Split(m.viewStatusBar(), "\n")
+	headerLine := m.viewStatusBar()
 	tabLines := packSegments(m.width, m.tabSegments())
 	keyLines := packSegments(m.width, m.keyBarSegments())
 
@@ -1338,19 +1338,18 @@ func (m *DashboardModel) View() string {
 		noticeLines = []string{fitWidth(m.viewNotice(), m.width)}
 	}
 
-	// Two horizontal rules frame the panels: one under the header, one above the
-	// key bar. Everything else is flexible and handed to the active panel.
-	const rules = 2
-	flexible := m.height - (len(headerLines) + len(tabLines) + len(keyLines) + len(noticeLines) + rules)
-	if flexible < minBodyHeight {
-		flexible = minBodyHeight
-	}
+	// Chrome first, then the panel gets the remainder. Computing the panel height
+	// as a subtraction (rather than letting the panel return whatever it likes) is
+	// what keeps the header and key bar pinned: a chatty server used to generate
+	// enough log rows to push both off the top and bottom of the screen.
+	chrome := headerChromeHeight(m.width, len(tabLines), len(keyLines)) + len(noticeLines)
+	bodyHeight := viewportHeight(m.height, chrome)
 
 	lines := make([]string, 0, m.height)
-	lines = append(lines, headerLines...)
+	lines = append(lines, headerLine)
 	lines = append(lines, Rule(m.width))
 	lines = append(lines, tabLines...)
-	lines = append(lines, strings.Split(m.viewBody(flexible), "\n")...)
+	lines = append(lines, strings.Split(m.viewBody(bodyHeight), "\n")...)
 	lines = append(lines, Rule(m.width))
 	if len(noticeLines) > 0 {
 		lines = append(lines, noticeLines...)
@@ -1386,7 +1385,7 @@ func (m *DashboardModel) viewTooSmall() string {
 		"The dashboard needs at least " + want + " cells (columns x rows).",
 		"This terminal reports " + have + ".",
 		"",
-		"Resize the window, or press [Q] 退出到原生 Linux 终端 to leave.",
+		"Resize the window, or press [Q] Exit to Shell to leave.",
 	}
 
 	// How much room is there for text? Unknown sizes get a comfortable default.
@@ -1404,7 +1403,7 @@ func (m *DashboardModel) viewTooSmall() string {
 		body := Theme.Body.Render(strings.Join(wrapped, "\n"))
 		// The [Q] hint is the one thing that must stay actionable, so it is
 		// rendered through KeyHint rather than as literal text.
-		body = strings.Replace(body, "[Q] 退出到原生 Linux 终端", KeyHint("Q", "退出到原生 Linux 终端"), 1)
+		body = strings.Replace(body, "[Q] Exit to Shell", KeyHint("Q", "Exit to Shell"), 1)
 		notice = Card("Terminal too small", body)
 	} else {
 		// Too narrow even for a bordered box: plain lines, with the way out
@@ -1412,7 +1411,7 @@ func (m *DashboardModel) viewTooSmall() string {
 		// the explanation is nice to have, the exit is not optional.
 		plain := []string{
 			Theme.Title.Render("Terminal too small"),
-			KeyHint("Q", "退出到原生 Linux 终端"),
+			KeyHint("Q", "Exit to Shell"),
 			"",
 		}
 		for _, line := range lines {
@@ -1444,25 +1443,59 @@ func (m *DashboardModel) viewStatusBar() string {
 		left += " " + Theme.Error.Render(GlyphCross+" docker daemon unreachable")
 	}
 
-	metrics := m.viewMetrics()
-	room := m.width - lipgloss.Width(left) - 1
-	if room >= lipgloss.Width(metrics) {
-		gap := strings.Repeat(" ", room-lipgloss.Width(metrics))
-		return fitWidth(left+gap+metrics, m.width)
+	// The header is exactly one row at every width the dashboard renders in. The
+	// metrics block is given whatever room is left and picks its own density; if
+	// that is nothing, the identity is truncated instead of wrapping, because a
+	// wrapped header pushes the panels down and the total height no longer fits.
+	leftWidth := lipgloss.Width(left)
+	budget := m.width - leftWidth - 2 // two spaces of separation
+	if budget < 0 {
+		budget = 0
 	}
-	// Narrow terminal: the identity wins, the metrics flow to the next line.
-	return fitWidth(left, m.width) + "\n" + fitWidth(Theme.Hint.Render("  ")+metrics, m.width)
+	metrics := m.viewMetrics(budget)
+
+	if budget == 0 {
+		return fitLineWidth(truncateToWidth(left, m.width), m.width)
+	}
+	gap := budget - lipgloss.Width(metrics)
+	if gap < 0 {
+		gap = 0
+	}
+	return fitLineWidth(left+strings.Repeat(" ", gap)+metrics, m.width)
 }
 
-// viewMetrics renders CPU and memory, the two figures an operator watches. The
-// memory figure is the shared MemoryBar, so the header and the wizard agree on
-// what "75%" looks like.
-func (m *DashboardModel) viewMetrics() string {
+// viewMetrics renders CPU and memory, the two figures an operator watches.
+//
+// The rendering degrades with the space actually available rather than assuming a
+// wide terminal. A cloud VM is often driven through a phone SSH client or an
+// 80-column tmux pane, and "mem ████░░ 98% 3074 / 3139 MB" needs 40+ cells on its
+// own — which is how the trailing `B` used to end up on a second line and shear
+// the whole header.
+func (m *DashboardModel) viewMetrics(budget int) string {
+	mode := chooseHeaderMode(budget)
+
 	if !m.statsOK {
-		return Theme.Hint.Render("cpu " + GlyphDot + " mem " + GlyphDot + " waiting for the first sample")
+		hint := "waiting for the first sample"
+		if mode == HeaderModeMinimal {
+			return Theme.Hint.Render("cpu " + GlyphDot + " mem")
+		}
+		return Theme.Hint.Render("cpu " + GlyphDot + " mem " + GlyphDot + " " + hint)
 	}
+
 	cpu := Theme.Subtitle.Render("cpu ") + Theme.Body.Render(fmt.Sprintf("%.1f%%", m.stats.CPUPercent))
-	mem := Theme.Subtitle.Render("mem ") + MemoryBar(m.stats.MemoryUsedMB, m.stats.MemoryLimitMB, ProgressBarWidth/2)
+	if mode == HeaderModeMinimal {
+		return cpu
+	}
+
+	pair := formatMemoryPair(m.stats.MemoryUsedMB, m.stats.MemoryLimitMB, mode)
+	mem := Theme.Subtitle.Render("mem ")
+	if mode == HeaderModeFull {
+		// The bar costs real width; the compact mode drops it and keeps the
+		// numbers, which are the part an operator acts on.
+		mem += ProgressBar(m.stats.MemoryPercent, ProgressBarWidth/2) + " "
+	}
+	mem += Theme.Body.Render(pair)
+
 	return cpu + Theme.Hint.Render("  "+GlyphDivider+"  ") + mem
 }
 
@@ -1496,18 +1529,33 @@ func (m *DashboardModel) tabSegments() []string {
 // CLAUDE.md §4.3 makes this bar a hard requirement, so it is built from the
 // shared KeyHint component and never omitted - not on an error and not on a
 // too-small terminal (where the notice itself offers [Q]).
+//
+// The wording is English to match the rest of the interface: a bar that mixes
+// "Restart" with a translated label reads as unfinished, and this is an
+// English-facing open-source tool.
 func (m *DashboardModel) keyBarSegments() []string {
 	return []string{
-		KeyHint("1-4", "切换面板"),
-		KeyHint("R", "重启"),
-		KeyHint("S", "停止"),
-		KeyHint("B", "备份"),
-		KeyHint("Q", "退出到原生 Linux 终端"),
+		KeyHint("1-4", "Tabs"),
+		KeyHint("R", "Restart"),
+		KeyHint("S", "Stop"),
+		KeyHint("B", "Backup"),
+		KeyHint("Q", "Exit to Shell"),
 	}
 }
 
 // viewBody renders the active panel into exactly height lines.
+//
+// "Exactly" is load-bearing. A panel that returns fewer lines than it was given
+// makes the rule and key bar below it drift upwards, so the footer is no longer
+// pinned to the bottom of the screen — which is the second half of the reported
+// layout bug. The console panel pads itself (it anchors log output to the bottom),
+// but the list panels naturally return only as many rows as they have content, so
+// the padding happens here for every panel uniformly.
 func (m *DashboardModel) viewBody(height int) string {
+	if height <= 0 {
+		return ""
+	}
+
 	var body string
 	switch m.tab {
 	case tabConsole:
@@ -1521,7 +1569,16 @@ func (m *DashboardModel) viewBody(height int) string {
 	default:
 		body = Theme.Hint.Render("unknown panel")
 	}
-	return clampLines(body, height)
+
+	// Truncate first (a panel may overshoot), then pad to exactly height.
+	lines := strings.Split(clampLines(body, height), "\n")
+	if len(lines) > height {
+		lines = lines[:height]
+	}
+	for len(lines) < height {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // -----------------------------------------------------------------------------
@@ -2341,6 +2398,16 @@ func nonEmpty(value, fallback string) string {
 // tea.WithAltScreen() puts the dashboard on the alternate screen buffer, which
 // means the shell the operator lands on after [Q] is exactly the one they left,
 // scrollback intact.
+// RunDashboard starts the full-screen dashboard and restores the terminal when
+// it returns.
+//
+// The terminal restoration is not decorative. Bubble Tea's AltScreen leaves the
+// terminal in the alternate buffer and, on some terminals (notably the minimal
+// ones shipped with cloud images), the terminal answers the DA1 device-attribute
+// query with "ESC[?1;0c" *after* the program has already closed its input. That
+// reply is then read by the shell, so the operator's prompt comes back with a
+// literal "1;0c" in front of it. Draining the pending input before handing
+// control back is what prevents that.
 func RunDashboard(ctx context.Context, cfg DashboardConfig) error {
 	model, err := NewDashboard(cfg)
 	if err != nil {
@@ -2356,17 +2423,25 @@ func RunDashboard(ctx context.Context, cfg DashboardConfig) error {
 
 	model.bindContext(ctx)
 	program := tea.NewProgram(model, tea.WithAltScreen(), tea.WithContext(model.ctx))
-	if _, err := program.Run(); err != nil {
+	_, runErr := program.Run()
+
+	// Give the shell a clean terminal before returning. This is what stops the
+	// "1;0c" artefact: the terminal's reply to the DA1 query can still be sitting
+	// in the input buffer after the program has closed stdin, and the shell would
+	// otherwise read it as the first characters of the prompt.
+	restoreTerminal()
+
+	if runErr != nil {
 		// A cancelled caller context (an SSH session closing, a supervisor
 		// stopping the process) ends the program with an error; that is a clean
 		// shutdown, not a failure to report.
 		if ctx != nil && ctx.Err() != nil {
 			return nil
 		}
-		if errors.Is(err, tea.ErrInterrupted) {
+		if errors.Is(runErr, tea.ErrInterrupted) {
 			return nil
 		}
-		return fmt.Errorf("running the dashboard: %w", err)
+		return fmt.Errorf("running the dashboard: %w", runErr)
 	}
 	return nil
 }

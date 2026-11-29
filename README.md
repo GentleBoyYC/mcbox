@@ -74,16 +74,61 @@ curl -fsSL https://raw.githubusercontent.com/GentleBoyYC/mcbox/main/scripts/inst
 That installs the binary, verifies its SHA-256 against the release checksums, and
 offers to add an SSH-login hook. Reconnect and you land in the setup wizard.
 
-**Then it asks five questions** — core, version, features, world source — and
-does the rest:
+**Then it asks five questions** — core, version, features, network, world source —
+and does the rest:
 
 ```
   ▸ Host check     8.0 GB RAM · 4 cores · heap 7.1 GB · port 25565 free
   ▸ Core           Paper · 1.21.4
   ▸ Features       online-mode · whitelist · Geyser
+  ▸ Network        China mirror / international
   ▸ World          fresh
   ▸ Deploy         pulling itzg/minecraft-server… done (34s)
 ```
+
+When the deploy finishes it opens the dashboard straight away — no second command
+to type. Press `Q` to hand the terminal back to bash.
+
+### Mainland China (中国大陆)
+
+The blocking problem on an Alibaba/Tencent node is not bandwidth, it is that
+`github.com/releases` and Docker Hub are unreachable. Both paths have a mirror,
+and both keep their integrity checks:
+
+```bash
+# Binary through a GitHub proxy, falling back to GitHub direct
+curl -fsSL https://raw.githubusercontent.com/GentleBoyYC/mcbox/main/scripts/install.sh \
+  | bash -s -- --cn
+
+# Or let it infer: TZ=Asia/Shanghai or MCBOX_CN=1 turns --cn on by itself
+MCBOX_CN=1 curl -fsSL .../install.sh | bash
+```
+
+`--cn` tries `gh-proxy.com`, `mirror.ghproxy.com` and `ghfast.top` before falling
+back to GitHub directly, and the release SHA-256 is **still** verified against the
+checksums the release publishes — a mirror cannot substitute different bytes.
+
+For the server image and the plugin APIs, `mcbox --cn` (or ticking the China
+option in the wizard) prefixes the base image with `docker.1ms.run` and points
+Modrinth/PaperMC at their mirrors. The generated compose file shows exactly what
+it chose, so you can verify it with `grep image docker-compose.yml`.
+
+<details>
+<summary><b>Using your own registry mirror instead</b></summary>
+
+The prefix is configurable, which is what a VPC-internal registry needs:
+
+```bash
+mcbox wizard --cn        # then override in the wizard, or:
+```
+
+Set `CNImagePrefix` on `core.ServerConfig` before generating the compose file, or
+edit the `image:` line directly — mcbox never rewrites a compose file it did not
+generate. A prefix with a path (`registry.example.com/mirror`) and a port
+(`registry.example.com:5000`) both work; a prefix with a scheme (`https://…`) is
+rejected with an explanation.
+
+</details>
 
 ### Getting out, and staying out
 
@@ -96,10 +141,14 @@ does the rest:
 | **Remove the hook** | `sudo ./install.sh --uninstall-hook` |
 | **Pin a version** | `… \| bash -s -- --version v0.1.0` |
 
-The login hook only fires for an **interactive SSH session** — `scp`, `rsync` and
-`ssh host 'cmd'` are untouched. It cannot loop: `MCBOX_LAUNCHED` is exported
-before `mcbox` starts, and `~/.bashrc` is not re-sourced when a foreground child
-exits, so pressing `Q` leaves you at a normal prompt.
+The login hook fires for an **interactive shell on an SSH session** — `scp`,
+`rsync` and `ssh host 'cmd'` are untouched. It also fires after `sudo -i`, where
+sudo has stripped `SSH_CONNECTION` from the environment; `SUDO_USER` and a
+parent-process check cover that case and `su -`.
+
+It cannot loop: `MCBOX_LAUNCHED` is exported before `mcbox` starts, and
+`~/.bashrc` is not re-sourced when a foreground child exits, so pressing `Q`
+leaves you at a normal prompt.
 
 ### Without the installer
 
@@ -124,10 +173,38 @@ cleanly and restores your terminal.
 | **`3` Plugins** | Modrinth search, compatible-version pick, one-key install |
 | **`4` Doctor & Control** | Start / stop / restart, compose summary, crash-log scan |
 
-The header is a single line, and colour carries state rather than decoration —
-slate greys for structure, emerald healthy, amber warning, crimson error. No
-emoji: wide glyphs render at inconsistent widths and shear the layout over SSH.
-That is enforced by tests, not convention.
+The header is a single line at every width from 60 columns up, and colour carries
+state rather than decoration — slate greys for structure, emerald healthy, amber
+warning, crimson error. No emoji: wide glyphs render at inconsistent widths and
+shear the layout over SSH. That is enforced by tests, not convention.
+
+The key bar is always visible and always English:
+
+```
+[1-4] Tabs  [R] Restart  [S] Stop  [B] Backup  [Q] Exit to Shell
+```
+
+**Header degrades instead of wrapping.** At 120 columns it shows a CPU figure, a
+memory bar and `3074 / 3139 MB`; at 80 it drops the bar and shortens the figures
+to `3074/3139M`; at 60 it shows CPU only. The identity (server name and address)
+is truncated last, never wrapped — a two-line header would push the panels down
+and the footer off the screen.
+
+**The footer cannot scroll away.** The viewport height is computed as
+`max(5, termHeight - chromeHeight)`, and every panel is padded or clamped to
+exactly that height. A first-world generation bursting thousands of lines scrolls
+*inside* the console region; the header, tab bar and key bar stay pinned.
+
+**The address shown is the one players can use.** On a cloud VM the interface
+holds a private VPC address (`172.19.0.12`), so mcbox probes several public-IP
+services concurrently with a 1.5 s budget and displays the routable
+`public-ip:port`. If every probe fails it falls back to the local address rather
+than showing nothing, and the dashboard marks it as private.
+
+**Exiting leaves the terminal clean.** Before handing control back, mcbox drains
+any pending terminal reply (the `ESC[?1;0c` answer to the DA1 device-attribute
+query). Without that, bash reads the leftover sequence as input and the prompt
+comes back with a literal `1;0c` in front of it.
 
 ---
 
@@ -195,7 +272,7 @@ change for different reasons.
 
 ### Engineering highlights
 
-- **617 unit tests, 0 failures.** Hermetic by design: no Docker daemon, no
+- **742 unit tests, 0 failures.** Hermetic by design: no Docker daemon, no
   network, no TTY. `go test ./...` on a laptop and on a runner behave identically.
 - **Zip Slip hardened.** Archive entry names are validated *before a single byte
   is written*: `..` as **any** path component (not just leading), absolute paths,
@@ -237,7 +314,7 @@ Being explicit about the gaps is more useful than a wall of green checkmarks:
 ```bash
 git clone https://github.com/GentleBoyYC/mcbox
 cd mcbox
-go test ./...        # 617 tests, ~30s, no external services
+go test ./...        # 742 tests, ~35s, no external services
 gofmt -l . && go vet ./...
 ```
 

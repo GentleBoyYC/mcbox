@@ -119,10 +119,18 @@ func BuildComposeDocument(cfg ServerConfig) (ComposeDocument, error) {
 		return ComposeDocument{}, fmt.Errorf("refusing to generate %s: %w", ComposeFileName, err)
 	}
 
+	// The image reference may carry a registry prefix when CN acceleration is on.
+	// It is resolved here rather than in Normalize so that flipping
+	// EnableCNMirror always changes the output, even on a config built earlier.
+	imageRef, err := n.ImageReference()
+	if err != nil {
+		return ComposeDocument{}, fmt.Errorf("refusing to generate %s: %w", ComposeFileName, err)
+	}
+
 	doc := ComposeDocument{
 		ProjectName:     n.ContainerName(),
 		ServiceName:     "minecraft",
-		Image:           MinecraftImage,
+		Image:           imageRef,
 		ContainerName:   n.ContainerName(),
 		Restart:         restartPolicy,
 		MemoryLimitMB:   n.EffectiveContainerLimitMB(),

@@ -613,6 +613,36 @@ func localAddress(port int) string {
 	return net.JoinHostPort(ip, strconv.Itoa(port))
 }
 
+// publicAddress resolves the address players should actually connect to.
+//
+// On a cloud VM the interface address is a private VPC address (172.19.0.12),
+// which is real-looking and completely unreachable from the internet. Showing it
+// in the header sends operators into a support conversation that starts with
+// "I gave everyone the IP you showed me". This probes for the public address and
+// falls back to the local one with a reason attached.
+//
+// The probe is bounded by infra.PublicIPProbeTimeout (1.5s) and runs concurrently
+// across several endpoints, so the dashboard start is not delayed perceptibly even
+// when every endpoint is unreachable.
+func publicAddress(ctx context.Context, port int) string {
+	if port <= 0 {
+		return ""
+	}
+	local := localAddress(port)
+
+	host, _, err := net.SplitHostPort(local)
+	if err != nil {
+		return local
+	}
+
+	prober := infra.NewPublicIPProber()
+	result := infra.ResolvePublicAddress(ctx, prober, host)
+	if strings.TrimSpace(result.IP) == "" {
+		return local
+	}
+	return net.JoinHostPort(result.IP, strconv.Itoa(port))
+}
+
 // -----------------------------------------------------------------------------
 // 5. Error -> exit code mapping
 // -----------------------------------------------------------------------------
@@ -1157,6 +1187,26 @@ func collectDoctorState(ctx context.Context, baseDir string) DoctorState {
 type cliOptions struct {
 	// dir is the --dir override. Empty means "resolve the default".
 	dir string
+	// cn and noCN are the --cn / --no-cn overrides for mainland-China network
+	// acceleration. Both false means "let the wizard ask, pre-seeded from TZ".
+	cn   bool
+	noCN bool
+}
+
+// cnMirror resolves the CN settings for this run.
+//
+// The two flags are mutually exclusive and validated at parse time. When neither
+// is given the wizard asks, so the returned mirror is merely a suggestion: the
+// operator still confirms it. When one is given, the wizard skips the question.
+func (o *cliOptions) cnMirror() (mirror core.CNMirror, skipPrompt bool) {
+	switch {
+	case o.cn:
+		return core.CNMirror{Enabled: true}, true
+	case o.noCN:
+		return core.CNMirror{Enabled: false}, true
+	default:
+		return core.CNMirror{Enabled: core.DetectCNByTimezone(os.Getenv("TZ"))}, false
+	}
 }
 
 // baseDir resolves the deployment directory for this run.
@@ -1221,12 +1271,16 @@ deployed it opens the management dashboard, otherwise it starts the setup wizard
 			if DecideRoute(state) == RouteDashboard {
 				return launchDashboard(cmd.Context(), baseDir)
 			}
-			return launchWizard(cmd.Context(), baseDir)
+			return launchWizard(cmd.Context(), baseDir, opts)
 		},
 	}
 
 	root.PersistentFlags().StringVar(&opts.dir, "dir", "",
 		"deployment directory (default: "+DefaultOptBaseDir+" when it is writable, else ~/"+fallbackBaseDirName+")")
+	root.PersistentFlags().BoolVar(&opts.cn, "cn", false,
+		"use a mainland-China Docker Hub mirror and CN plugin mirrors (skips the network question)")
+	root.PersistentFlags().BoolVar(&opts.noCN, "no-cn", false,
+		"never use a China mirror, even if the timezone suggests it (skips the network question)")
 
 	// A usage error is the only case where cobra should still print the usage
 	// text: a dead Docker daemon must not dump the help screen at someone who
@@ -1259,7 +1313,7 @@ it on an existing deployment re-checks and rewrites the compose file; the world
 data is never touched.`,
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return launchWizard(cmd.Context(), opts.baseDir())
+			return launchWizard(cmd.Context(), opts.baseDir(), opts)
 		},
 	}
 }
@@ -1329,7 +1383,7 @@ func newVersionCmd() *cobra.Command {
 // The directory is created here rather than during routing: this is the moment
 // mcbox has committed to writing a deployment, so a failure is a real preflight
 // error the operator must see, not a routing side effect.
-func launchWizard(ctx context.Context, baseDir string) error {
+func launchWizard(ctx context.Context, baseDir string, opts *cliOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1337,21 +1391,80 @@ func launchWizard(ctx context.Context, baseDir string) error {
 		return fmt.Errorf("%w: preparing the deployment directory: %v (pass --dir to use another location, e.g. --dir ~/mcbox)", ErrPreflight, err)
 	}
 
+	mirror, skipPrompt := core.CNMirror{}, false
+	if opts != nil {
+		mirror, skipPrompt = opts.cnMirror()
+	}
+
 	result, err := ui.RunWizard(ctx, ui.WizardOptions{
-		BaseDir:   baseDir,
-		DataDir:   filepath.Join(baseDir, "data"),
-		BackupDir: filepath.Join(baseDir, "backups"),
-		MirrorURL: core.DefaultMirrorURL,
+		BaseDir:      baseDir,
+		DataDir:      filepath.Join(baseDir, "data"),
+		BackupDir:    filepath.Join(baseDir, "backups"),
+		MirrorURL:    core.DefaultMirrorURL,
+		CNMirror:     mirror,
+		SkipCNPrompt: skipPrompt,
 	})
 	if err != nil {
 		return classifyRunError(err)
 	}
+
+	// Hand straight over to the dashboard. Leaving the operator at a bash prompt
+	// after a successful deploy means the first thing they must do is type the
+	// command they were already in — the wizard is the start of the session, not
+	// the end of it.
+	//
+	// This only runs when there is a terminal to take over. Under `mcbox wizard`
+	// in a script, or with stdout redirected, requireTerminal refuses and we fall
+	// through to the quiet success path instead of erroring: the deployment did
+	// succeed, and that is what the exit code should say.
+	if result != nil && ui.CanTakeOverTerminal() {
+		fmt.Fprintln(os.Stdout, "")
+		fmt.Fprintln(os.Stdout, ui.Theme.Success.Render(ui.GlyphCheck+" server is up — opening the dashboard (press Q to leave)"))
+		if err := ui.RunDashboard(ctx, dashboardConfigFromResult(ctx, baseDir, result)); err == nil {
+			return nil
+		}
+		// A dashboard failure after a successful deploy is not a deploy failure.
+		// Fall back to the quiet exit so the operator is not told the wrong thing.
+	}
 	// Success prints nothing: the SSH takeover hook drops straight back to the
-	// bash prompt, where `mcbox` reopens the (now deployed) dashboard. The result
-	// is deliberately discarded rather than logged — the compose file it wrote is
-	// the state, and this process is about to exit.
+	// bash prompt, where `mcbox` reopens the (now deployed) dashboard.
 	_ = result
 	return nil
+}
+
+// dashboardConfigFromResult builds the dashboard configuration for a deployment
+// the wizard just created, without re-reading the compose file.
+//
+// It exists rather than simply calling launchDashboard because that function
+// re-parses the file from disk; here the authoritative values are already in
+// memory, and a parse round-trip could only introduce a divergence between what
+// was deployed and what is displayed.
+func dashboardConfigFromResult(ctx context.Context, baseDir string, result *ui.WizardResult) ui.DashboardConfig {
+	cfg := result.Config
+
+	serverName := strings.TrimSpace(cfg.ServerName)
+	if serverName == "" {
+		serverName = core.DefaultServerName
+	}
+
+	javaPort := cfg.Port
+	if javaPort <= 0 {
+		javaPort = core.DefaultPort
+	}
+
+	return ui.DashboardConfig{
+		ServerName:    serverName,
+		ContainerName: cfg.ContainerName(),
+		ComposePath:   result.ComposePath,
+		DataDir:       result.DataDir,
+		BackupDir:     filepath.Join(baseDir, "backups"),
+		MCVersion:     displayOr(cfg.MCVersion, core.DefaultMCVersion),
+		CoreType:      string(cfg.CoreType),
+		Address:       publicAddress(ctx, javaPort),
+		UID:           cfg.RunAsUID,
+		GID:           cfg.RunAsGID,
+		MirrorURL:     cfg.MirrorURL,
+	}
 }
 
 // launchDashboard assembles the dashboard's configuration from the deployment on
@@ -1401,7 +1514,7 @@ func launchDashboard(ctx context.Context, baseDir string) error {
 		// ui.DashboardConfig.CoreType is a plain string: the UI only ever
 		// displays it, so it does not need (and must not need) core's type.
 		CoreType:  deployment.CoreType,
-		Address:   localAddress(javaPort),
+		Address:   publicAddress(ctx, javaPort),
 		UID:       deployment.UID,
 		GID:       deployment.GID,
 		MirrorURL: core.DefaultMirrorURL,

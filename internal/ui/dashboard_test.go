@@ -506,6 +506,9 @@ func TestQuitOutranksPendingConfirmation(t *testing.T) {
 // TestViewAtNormalSizeContainsHeaderTabsAndKeys checks the three things an
 // operator needs to see at all times: which server this is, which panels exist,
 // and how to get out.
+//
+// The key-bar assertions are English because the whole interface is: a bar that
+// mixed "Restart" with a translated label read as unfinished.
 func TestViewAtNormalSizeContainsHeaderTabsAndKeys(t *testing.T) {
 	cfg := testConfig()
 	model := sized(t, cfg, 120, 40)
@@ -519,11 +522,11 @@ func TestViewAtNormalSizeContainsHeaderTabsAndKeys(t *testing.T) {
 		"Plugins",          // tab 3
 		"Doctor & Control", // tab 4
 		"Q",                // the way out
-		"退出",               // ... spelled out, per CLAUDE.md §4.3
-		"切换面板",             // the key bar is complete, not truncated
-		"重启",               //
-		"停止",               //
-		"备份",               //
+		"Exit to Shell",    // ... spelled out, per CLAUDE.md §4.3
+		"Tabs",             // the key bar is complete, not truncated
+		"Restart",          //
+		"Stop",             //
+		"Backup",           //
 	}
 	for _, want := range required {
 		if !strings.Contains(out, want) {

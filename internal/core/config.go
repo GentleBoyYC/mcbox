@@ -115,6 +115,25 @@ type ServerConfig struct {
 	// image default", which is what a single-tenant VPS wants.
 	RunAsUID int
 	RunAsGID int
+
+	// EnableCNMirror switches on the mainland-China network adaptations: a Docker
+	// Hub registry prefix for the base image, and mirror base URLs for the plugin
+	// APIs. It is opt-in because a wrong registry prefix turns a slow pull into a
+	// hard "manifest unknown" failure, which is worse than the slow pull.
+	EnableCNMirror bool
+	// CNImagePrefix overrides the auto-chosen registry prefix when EnableCNMirror
+	// is set. Empty means core.DefaultCNImagePrefix. A value such as
+	// "registry.example.com/" is used verbatim, which is how an operator on a
+	// VPC points at their internal mirror.
+	CNImagePrefix string
+	// CNModrinthBase and CNPaperAPIBase override the plugin API bases. Empty means
+	// "derive from EnableCNMirror".
+	CNModrinthBase string
+	CNPaperAPIBase string
+	// BaseImage overrides the server image reference entire. Empty means
+	// MinecraftImage. It exists so an operator can pin a digest or a private
+	// mirror; the CN prefix is applied on top of it.
+	BaseImage string
 }
 
 // DefaultServerConfig returns the configuration the wizard starts from.
@@ -170,6 +189,20 @@ func (c ServerConfig) Normalize() ServerConfig {
 		n.MirrorURL = DefaultMirrorURL
 	}
 	n.WorldZipPath = strings.TrimSpace(n.WorldZipPath)
+
+	// CN fields: trim only. Resolving the effective prefix is deliberately NOT
+	// done here — Normalize must stay a pure "fill in blanks" step, and the
+	// prefix depends on EnableCNMirror (see EffectiveImagePrefix), so freezing it
+	// here would make toggling CN mode a no-op unless the caller rebuilt the
+	// config. An explicitly set MirrorURL wins over the CN default so that a
+	// custom mirror survives switching CN mode on.
+	n.CNImagePrefix = strings.TrimSpace(n.CNImagePrefix)
+	n.CNModrinthBase = strings.TrimSpace(n.CNModrinthBase)
+	n.CNPaperAPIBase = strings.TrimSpace(n.CNPaperAPIBase)
+	n.BaseImage = strings.TrimSpace(n.BaseImage)
+	if n.EnableCNMirror && n.CNModrinthBase != "" && n.MirrorURL == DefaultMirrorURL {
+		n.MirrorURL = n.CNModrinthBase
+	}
 	return n
 }
 
@@ -235,6 +268,22 @@ func (c ServerConfig) Validate() error {
 
 	if err := validateMirrorURL(n.MirrorURL); err != nil {
 		return err
+	}
+
+	// CN settings: validate the prefix and, if the compose file will be written,
+	// prove the final image reference is well formed. A prefix that produces
+	// "//itzg/minecraft-server" would fail at `docker compose pull` with a
+	// message that says nothing about the prefix, so it is rejected here instead.
+	if err := ValidateImagePrefix(n.EffectiveImagePrefix()); err != nil {
+		return err
+	}
+	if _, err := n.ImageReference(); err != nil {
+		return err
+	}
+	if n.EnableCNMirror {
+		if err := n.CNMirrorFromConfig().Validate(); err != nil {
+			return err
+		}
 	}
 
 	if n.RunAsUID < 0 || n.RunAsGID < 0 {

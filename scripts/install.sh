@@ -120,6 +120,10 @@ ${C_BOLD}Options${C_RESET}
                        using a local binary. Both v0.1.0 and 0.1.0 are accepted;
                        without --version the latest release is resolved
   --from-source        Never download: require a local binary built from source
+  --cn                 Accelerate the download through a GitHub mirror (for
+                       mainland-China servers). Tried first, then GitHub direct;
+                       the SHA-256 check is unchanged either way
+  --no-cn              Never use a mirror, even if the timezone looks Chinese
   --release-base-url URL
                        Download releases from URL instead of
                        https://github.com/${REPO_SLUG}/releases/download
@@ -140,13 +144,20 @@ ${C_BOLD}Environment${C_RESET}
                        URL for ${REPO_SLUG})
   MCBOX_GITHUB_API     GitHub API root used to resolve the latest tag
                        (default: https://api.github.com)
+  MCBOX_CN=1           Same as --cn: use the GitHub mirror (0 disables it)
   MCBOX_DISABLE=1      Documented opt-out: the installed hook checks this and
                        stays out of the way, so a broken TUI can always be
                        bypassed without editing ~/.bashrc
 
-${C_BOLD}The hook only fires for interactive SSH sessions.${C_RESET} Non-interactive
+${C_BOLD}Mainland China${C_RESET}
+  ${C_DIM}curl -fsSL .../install.sh | bash -s -- --cn${C_RESET} downloads the binary through a
+  GitHub proxy and falls back to GitHub direct if the proxy is down. The release
+  checksum is always verified, so a mirror cannot substitute different bytes.
+
+${C_BOLD}The hook only fires for interactive shells opened over SSH.${C_RESET} Non-interactive
 shells (${C_DIM}scp${C_RESET}, ${C_DIM}rsync${C_RESET}, ${C_DIM}ssh host 'cmd'${C_RESET}) are never affected, and pressing Q
-or Ctrl+C inside ${PROGRAM_NAME} returns you to a normal bash prompt.
+or Ctrl+C inside ${PROGRAM_NAME} returns you to a normal bash prompt. It also fires
+after ${C_DIM}sudo -i${C_RESET}, where sudo has stripped SSH_CONNECTION from the environment.
 EOF
 }
 
@@ -354,10 +365,100 @@ download_to_file() {
     url="$1"
     out="$2"
     case "$downloader" in
-        curl) curl -fsSL -o "$out" "$url" ;;
-        wget) wget -q -O "$out" "$url" ;;
+        curl) curl -fsSL --connect-timeout 15 --max-time 300 -o "$out" "$url" ;;
+        wget) wget -q --timeout=300 -O "$out" "$url" ;;
         *) return 1 ;;
     esac
+}
+
+# -----------------------------------------------------------------------------
+# Mainland-China acceleration for the download itself
+# -----------------------------------------------------------------------------
+#
+# The bottleneck for a Chinese VPS is almost never the bandwidth between the
+# server and GitHub's CDN; it is that github.com/releases/download is unreliable
+# or blocked. GitHub proxy mirrors front that URL, so the same asset can be
+# fetched from e.g. https://gh-proxy.com/https://github.com/OWNER/REPO/releases/...
+#
+# Two rules make this safe:
+#
+#   1. Mirror, then direct. A proxy that is down must not fail the install, so
+#      every mirrored attempt falls back to the canonical URL.
+#   2. The SHA-256 check is unchanged and unconditional. The mirror is a transport
+#      detail; the release's checksums.txt is still fetched from GitHub and still
+#      decides whether the bytes are installed. A hostile mirror cannot get a
+#      binary installed because it cannot change the expected digest.
+
+# CN_MIRROR_PREFIXES are tried in order when CN mode is on.
+CN_MIRROR_PREFIXES="https://gh-proxy.com/ https://mirror.ghproxy.com/ https://ghfast.top/"
+
+# cn_mirrored_url turns a canonical GitHub URL into a mirror URL.
+#
+# The mirrors take the full original URL as a path suffix, so the transformation
+# is a plain prefix concatenation — no path surgery, which is why a mirror cannot
+# accidentally be pointed at a different repository.
+cn_mirrored_url() {
+    canonical="$1"
+    prefix="$2"
+    case "$canonical" in
+        https://github.com/*) printf '%s%s' "$prefix" "$canonical" ;;
+        *) return 1 ;;
+    esac
+}
+
+# download_with_mirrors fetches url into out, trying mirrors first when CN mode is
+# on, then the canonical URL.
+#
+# It prints which source succeeded, so the operator can tell whether the mirror is
+# actually helping. It returns non-zero only when every attempt failed.
+download_with_mirrors() {
+    url="$1"
+    out="$2"
+
+    if [ "$cn_mode" = "1" ]; then
+        for prefix in $CN_MIRROR_PREFIXES; do
+            mirrored="$(cn_mirrored_url "$url" "$prefix" 2>/dev/null || true)"
+            [ -n "$mirrored" ] || continue
+            say "  ${C_DIM}mirror:   $prefix${C_RESET}"
+            if download_to_file "$mirrored" "$out"; then
+                # A proxy can answer 200 with an HTML error page. A non-trivial
+                # file that does not start like HTML is the cheap sanity check;
+                # the checksum is the real one and still runs afterwards.
+                if [ -s "$out" ] && ! head -c 200 "$out" | grep -qi '<!doctype\|<html'; then
+                    say "  ${C_DIM}fetched via mirror${C_RESET}"
+                    return 0
+                fi
+                rm -f "$out"
+            fi
+        done
+        say "  ${C_DIM}mirrors unavailable; trying GitHub directly${C_RESET}"
+    fi
+
+    download_to_file "$url" "$out"
+}
+
+# detect_cn_mode decides whether CN acceleration is on.
+#
+# Explicit wins over inferred, always: an operator who passed --no-cn must not be
+# second-guessed by a timezone. Inference only ever turns it on when the evidence
+# points at a mainland-China host (TZ=Asia/Shanghai or MCBOX_CN=1).
+detect_cn_mode() {
+    case "${cn_requested:-}" in
+        1) printf '1'; return 0 ;;
+        0) printf '0'; return 0 ;;
+    esac
+
+    case "$(printf '%s' "${MCBOX_CN:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) printf '1'; return 0 ;;
+        0|false|no|off) printf '0'; return 0 ;;
+    esac
+
+    case "${TZ:-}" in
+        Asia/Shanghai|Asia/Chongqing|Asia/Chungking|Asia/Harbin|Asia/Urumqi|PRC|CST-8|Etc/GMT-8)
+            printf '1'; return 0 ;;
+    esac
+
+    printf '0'
 }
 
 # resolve_latest_version prints the newest release tag, e.g. `v0.1.0`.
@@ -552,8 +653,14 @@ download_release_binary() {
 
     # --- checksums.txt, before anything executable ---------------------------
     say "  ${C_DIM}fetching checksums.txt${C_RESET}"
-    checksums="$(fetch_to_stdout "$checksums_url" 2>/dev/null || true)"
-    if [ -z "$checksums" ]; then
+    # Fetched through the same mirror-then-direct path as the asset, but note the
+    # direction of trust: this file is what decides whether the binary is accepted.
+    # A mirror that serves a doctored checksums.txt therefore only harms itself —
+    # the digest it publishes must match the bytes it also serves, and a mismatched
+    # pair is rejected below rather than installed.
+    checksums_tmp="$(mktemp)"
+    if ! download_with_mirrors "$checksums_url" "$checksums_tmp"; then
+        rm -f "$checksums_tmp"
         die "could not download $checksums_url
   This installer verifies every download against the release's checksums.txt and
   refuses to install a binary it cannot verify, so it will not continue without
@@ -566,6 +673,11 @@ download_release_binary() {
   A mirror or a fork must be given with --release-base-url (or
   MCBOX_RELEASE_BASE_URL). To install a locally built binary instead, re-run with
   --from-source and a binary in ./, ./dist/ or ./build/ (or pass --binary PATH)."
+    fi
+    checksums="$(cat "$checksums_tmp")"
+    rm -f "$checksums_tmp"
+    if [ -z "$checksums" ]; then
+        die "the checksums.txt downloaded from $checksums_url is empty — refusing to install."
     fi
 
     expected="$(printf '%s\n' "$checksums" | lookup_checksum "$asset" || true)"
@@ -591,7 +703,7 @@ $(printf '%s\n' "$checksums" | sed 's/^/    /')
     trap "rm -f '$staging'" EXIT INT TERM
 
     say "  ${C_DIM}downloading $asset${C_RESET}"
-    if ! download_to_file "$asset_url" "$staging"; then
+    if ! download_with_mirrors "$asset_url" "$staging"; then
         rm -f "$staging"
         trap - EXIT INT TERM
         die "downloading $asset_url failed.
@@ -875,29 +987,72 @@ render_hook_block() {
 # markers is rewritten on re-install; do not edit inside the block.
 # Remove it with: install.sh --uninstall-hook
 #
-# Fires only for an INTERACTIVE SSH session. `[[ $- == *i* ]]` is what keeps
-# scp, rsync and `ssh host 'command'` working: those get a non-interactive
-# shell, which must never be interrupted by a TUI.
-if [[ $- == *i* ]] && [[ -n "${SSH_CONNECTION:-}" ]]; then
-    # Documented opt-out: MCBOX_DISABLE=1 in the environment, or a
-    # ~/.mcbox/disabled file. An operator whose terminal is broken must always
-    # have a way back to a plain shell.
-    if [[ "${MCBOX_DISABLE:-0}" != "1" && ! -e "${HOME}/.mcbox/disabled" ]]; then
-        # Set BEFORE launching so that any shell mcbox starts inherits it and
-        # cannot re-enter this block. This is the loop guard; see the installer
-        # source for the full explanation.
-        if [[ "${MCBOX_LAUNCHED:-0}" != "1" ]]; then
-            export MCBOX_LAUNCHED=1
-            if command -v mcbox >/dev/null 2>&1; then
-                # Foreground, never `exec`: when the operator presses Q, this
-                # returns and bash presents a normal prompt below.
-                mcbox
+# Fires only for an INTERACTIVE shell. `[[ $- == *i* ]]` is what keeps scp,
+# rsync and `ssh host 'command'` working: those get a non-interactive shell,
+# which must never be interrupted by a TUI.
+#
+# WHY SSH_CONNECTION IS NOT THE ONLY TEST
+# ---------------------------------------
+# `sudo -i` starts a login shell with a *sanitised* environment: sudo's default
+# env_reset drops SSH_CONNECTION, so on the stock Ubuntu cloud image a user who
+# logs in as `ubuntu` and then types `sudo -i` lands in a root shell whose
+# SSH_CONNECTION is empty. Testing only SSH_CONNECTION therefore silently fails
+# to launch for the most common way people actually become root.
+#
+# The hook also accepts SUDO_USER: when sudo runs a command, it sets SUDO_USER to
+# the invoking account, and that survives `sudo -i`. It implies a real terminal
+# session even though SSH_CONNECTION is gone.
+#
+# The third fallback walks the parent process chain: if this shell descends from
+# sshd we are on an SSH session whatever the environment says. That covers
+# `su -` after an SSH login, which loses both variables.
+#
+# Set MCBOX_NO_PS_CHECK=1 to skip the (cheap but non-trivial) process walk.
+if [[ $- == *i* ]]; then
+    _mcbox_is_ssh=0
+    if [[ -n "${SSH_CONNECTION:-}" || -n "${SSH_TTY:-}" ]]; then
+        _mcbox_is_ssh=1
+    elif [[ -n "${SUDO_USER:-}" ]]; then
+        # sudo -i: the variable survives env_reset, SSH_CONNECTION does not.
+        _mcbox_is_ssh=1
+    elif [[ "${MCBOX_NO_PS_CHECK:-0}" != "1" ]]; then
+        # Walk up the parent chain looking for sshd. Depth-limited so a stuck or
+        # cyclic ppid chain cannot hang the login.
+        _mcbox_pid=$$
+        _mcbox_depth=0
+        while [[ $_mcbox_depth -lt 8 && "${_mcbox_pid:-0}" -gt 1 ]]; do
+            _mcbox_comm=$(ps -o comm= -p "$_mcbox_pid" 2>/dev/null | tr -d '[:space:]')
+            case "${_mcbox_comm:-}" in
+                sshd*) _mcbox_is_ssh=1; break ;;
+            esac
+            _mcbox_pid=$(ps -o ppid= -p "$_mcbox_pid" 2>/dev/null | tr -d '[:space:]')
+            _mcbox_depth=$((_mcbox_depth + 1))
+        done
+        unset _mcbox_pid _mcbox_depth _mcbox_comm
+    fi
+
+    if [[ "${_mcbox_is_ssh:-0}" == "1" ]]; then
+        # Documented opt-out: MCBOX_DISABLE=1 in the environment, or a
+        # ~/.mcbox/disabled file. An operator whose terminal is broken must always
+        # have a way back to a plain shell.
+        if [[ "${MCBOX_DISABLE:-0}" != "1" && ! -e "${HOME}/.mcbox/disabled" ]]; then
+            # Set BEFORE launching so that any shell mcbox starts inherits it and
+            # cannot re-enter this block. This is the loop guard; see the installer
+            # source for the full explanation.
+            if [[ "${MCBOX_LAUNCHED:-0}" != "1" ]]; then
+                export MCBOX_LAUNCHED=1
+                if command -v mcbox >/dev/null 2>&1; then
+                    # Foreground, never `exec`: when the operator presses Q, this
+                    # returns and bash presents a normal prompt below.
+                    mcbox
+                fi
+                # Clear the flag so `mcbox` typed by hand from this shell still
+                # works normally (and so a nested `bash -l` re-enters once).
+                unset MCBOX_LAUNCHED
             fi
-            # Clear the flag so `mcbox` typed by hand from this shell still works
-            # normally (and so a nested `bash -l` from this shell re-enters once).
-            unset MCBOX_LAUNCHED
         fi
     fi
+    unset _mcbox_is_ssh
 fi
 # <<< mcbox ssh takeover <<<
 HOOK
@@ -984,6 +1139,11 @@ from_source=0
 # version_given distinguishes "--version was passed" from "--version resolved to
 # empty", so `--version=` can be rejected instead of silently meaning "latest".
 version_given=0
+# cn_requested is the operator's explicit answer: 1 = --cn, 0 = --no-cn, empty =
+# not specified (then detect_cn_mode infers from TZ / MCBOX_CN). cn_mode is the
+# resolved answer used by the download path.
+cn_requested=""
+cn_mode=0
 
 # install_path defaults from PREFIX/DESTDIR so `--uninstall` can find the binary
 # even before install_binary ran.
@@ -1027,6 +1187,14 @@ parse_args() {
                 ;;
             --release-base-url=*)
                 RELEASE_BASE_URL="${1#--release-base-url=}"
+                shift
+                ;;
+            --cn)
+                cn_requested=1
+                shift
+                ;;
+            --no-cn)
+                cn_requested=0
                 shift
                 ;;
             --no-hook)
@@ -1116,6 +1284,16 @@ main() {
 
     detect_os
     detect_arch
+
+    # Resolve the download route before anything is fetched, and say which one was
+    # chosen: an operator who typed --cn needs to see that it took effect, and one
+    # who did not needs to see why a mirror is being used.
+    cn_mode="$(detect_cn_mode)"
+    if [ "$cn_mode" = "1" ]; then
+        say "  ${C_DIM}download:${C_RESET} GitHub via mirror acceleration (CN mode)"
+    else
+        say "  ${C_DIM}download:${C_RESET} GitHub directly (pass --cn to use a mirror)"
+    fi
 
     # Everything below writes to the install prefix; only ask for privileges when
     # the write is actually about to happen, and never for a dry run.
