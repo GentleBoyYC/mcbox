@@ -2,7 +2,10 @@ module github.com/GentleBoyYC/mcbox
 
 go 1.23.0
 
-require github.com/docker/docker v28.5.2+incompatible
+require (
+	github.com/charmbracelet/x/term v0.2.1
+	github.com/docker/docker v28.5.2+incompatible
+)
 
 require (
 	github.com/atotto/clipboard v0.1.4 // indirect
@@ -12,7 +15,6 @@ require (
 	github.com/charmbracelet/x/ansi v0.10.1 // indirect
 	github.com/charmbracelet/x/cellbuf v0.0.13 // indirect
 	github.com/charmbracelet/x/exp/strings v0.0.0-20240722160745-212f7b056ed0 // indirect
-	github.com/charmbracelet/x/term v0.2.1 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/erikgeiser/coninput v0.0.0-20211004153227-1c3628e74d0f // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect

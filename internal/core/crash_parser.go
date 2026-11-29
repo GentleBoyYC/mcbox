@@ -678,6 +678,138 @@ func buildNetworkDiagnosis(s logScan) Diagnosis {
 }
 
 // -----------------------------------------------------------------------------
+// image pull failure (the wizard's pre-start path)
+// -----------------------------------------------------------------------------
+
+// PullFailureOptions parameterises DiagnosePullFailure.
+type PullFailureOptions struct {
+	// Image is the reference that was being pulled, for example
+	// "itzg/minecraft-server:latest". Empty means MinecraftImage.
+	Image string
+	// CNMirror reports whether mcbox was already configured to use a
+	// mainland-China registry prefix. It changes the advice: when the mirror is
+	// already on and the pull still times out, telling the operator to "configure
+	// a mirror" is useless — the thing to try is a different prefix, or direct.
+	CNMirror bool
+}
+
+// DiagnosePullFailure explains a failed `docker pull` / `docker compose pull`.
+//
+// It differs from Diagnose in three ways, all of which matter before the first
+// deploy:
+//
+//  1. It never returns the "no known signature" fallback as an *unknown* code: a
+//     pull that failed is a network or reference problem, and the operator needs
+//     a next step, not a shrug.
+//  2. For network failures it returns a bilingual (English + 简体中文) remediation
+//     block. The daemon's own message is a bare `i/o timeout` or `TLS handshake
+//     timeout`; that text is accurate and completely unactionable, and the person
+//     seeing it is very often on a Chinese cloud host where Docker Hub is simply
+//     unreachable and the answer is a registry mirror.
+//  3. The advice is aware of whether CN mode is already on, because "configure a
+//     mirror" is wrong advice for a host that already has one.
+//
+// The returned guide is empty when the failure is not network related (a bad tag,
+// for instance), because pasting mirror instructions over "manifest unknown" would
+// send the operator down the wrong path.
+func DiagnosePullFailure(err error, opts PullFailureOptions) ([]Diagnosis, string) {
+	if err == nil {
+		// Nothing failed. Returning a diagnosis here would be inventing a problem,
+		// and the caller that asked clearly has a bug.
+		return nil, ""
+	}
+
+	image := strings.TrimSpace(opts.Image)
+	if image == "" {
+		image = MinecraftImage
+	}
+
+	diagnoses := Diagnose(CrashInput{Logs: err.Error()})
+
+	// Ensure there is always exactly one actionable diagnosis. A pull failure
+	// before the container exists has no exit code and usually one line of text,
+	// so the rule engine can legitimately find nothing.
+	if len(diagnoses) == 0 {
+		diagnoses = []Diagnosis{{
+			Code:     CodeUnknown,
+			Severity: SeverityCritical,
+			Title:    "Could not pull the server image",
+			Cause:    "the image could not be downloaded, so no container was created.",
+			ActionableFix: "check that the image reference is correct and that this host can reach its registry; " +
+				"run `mcbox doctor` for a full preflight",
+		}}
+	}
+
+	network := false
+	for _, d := range diagnoses {
+		if d.Code == CodeNetworkFailure {
+			network = true
+			break
+		}
+	}
+	if !network {
+		return diagnoses, ""
+	}
+
+	guide := MirrorAccelerationGuide(image, opts.CNMirror)
+	// Attach the same guidance to the structured diagnosis so a caller that only
+	// renders Diagnosis.ActionableFix (the doctor panel) still gets the full text.
+	for i := range diagnoses {
+		if diagnoses[i].Code == CodeNetworkFailure {
+			diagnoses[i].ActionableFix = guide
+		}
+	}
+	return diagnoses, guide
+}
+
+// MirrorAccelerationGuide returns the bilingual remediation block for a network
+// failure while pulling a container image.
+//
+// It is exported so the installer-facing code and the doctor can reuse the exact
+// same wording: two slightly different mirror instructions in one product is how
+// an operator ends up unsure which one is current.
+func MirrorAccelerationGuide(image string, cnMirror bool) string {
+	if strings.TrimSpace(image) == "" {
+		image = MinecraftImage
+	}
+
+	var b strings.Builder
+	b.WriteString("镜像加速 / Mirror acceleration\n")
+
+	if cnMirror {
+		b.WriteString("\n原因 / Cause:\n")
+		b.WriteString("  已启用国内镜像加速，但当前镜像前缀仍不可达。\n")
+		b.WriteString("  CN mirror acceleration is on, but the configured registry prefix is unreachable.\n")
+		b.WriteString("\n解决办法 / What to do:\n")
+		b.WriteString("  1) 换一个镜像前缀重试 / Try a different registry prefix:\n")
+		b.WriteString("       mcbox wizard --cn            # default prefix: " + DefaultCNImagePrefix + "\n")
+		b.WriteString("       # or point CNImagePrefix at your VPC-internal mirror\n")
+		b.WriteString("  2) 先直连 Docker Hub 验证镜像本身可用 / Verify the image against Docker Hub:\n")
+		b.WriteString("       mcbox wizard --no-cn\n")
+		b.WriteString("  3) 手工确认该镜像存在于所选镜像源 / Confirm the image exists on that mirror:\n")
+		b.WriteString("       docker pull " + DefaultCNImagePrefix + "/" + image + "\n")
+		return b.String()
+	}
+
+	b.WriteString("\n原因 / Cause:\n")
+	b.WriteString("  宿主机无法通过 HTTPS 访问容器镜像仓库（Docker Hub）：连接超时、TLS 握手失败或 DNS 解析失败。\n")
+	b.WriteString("  The host cannot reach the container registry over HTTPS: connection timeout,\n")
+	b.WriteString("  TLS handshake failure or DNS resolution failure.\n")
+	b.WriteString("\n解决办法 / What to do:\n")
+	b.WriteString("  1) 配置 Docker 镜像加速器后重试 / Configure a registry mirror, then retry:\n")
+	b.WriteString("       sudo mkdir -p /etc/docker\n")
+	b.WriteString("       sudo tee /etc/docker/daemon.json >/dev/null <<'EOF'\n")
+	b.WriteString("       { \"registry-mirrors\": [\"https://" + DefaultCNImagePrefix + "\"] }\n")
+	b.WriteString("       EOF\n")
+	b.WriteString("       sudo systemctl restart docker\n")
+	b.WriteString("  2) 或者让 mcbox 直接使用国内镜像前缀 / Or let mcbox use a CN prefix for you:\n")
+	b.WriteString("       mcbox wizard --cn\n")
+	b.WriteString("  3) 确认镜像可拉取 / Confirm the image is pullable:\n")
+	b.WriteString("       docker pull " + DefaultCNImagePrefix + "/" + image + "\n")
+	return b.String()
+}
+
+// -----------------------------------------------------------------------------
 // unknown
 // -----------------------------------------------------------------------------
 

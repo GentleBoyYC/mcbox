@@ -89,6 +89,12 @@ and does the rest:
 When the deploy finishes it opens the dashboard straight away — no second command
 to type. Press `Q` to hand the terminal back to bash.
 
+**If a pull times out**, the wizard does not just print the Docker daemon's
+`i/o timeout`. It explains the cause and the fix in both English and 简体中文, with
+the exact `daemon.json` mirror block and the `mcbox wizard --cn` alternative. The
+advice changes when CN mode is already on — telling a host that already has a
+mirror to "configure a mirror" would be useless.
+
 ### Mainland China (中国大陆)
 
 The blocking problem on an Alibaba/Tencent node is not bandwidth, it is that
@@ -206,6 +212,15 @@ any pending terminal reply (the `ESC[?1;0c` answer to the DA1 device-attribute
 query). Without that, bash reads the leftover sequence as input and the prompt
 comes back with a literal `1;0c` in front of it.
 
+**The wizard does not smudge.** It runs in inline mode, so huh redraws by moving
+the cursor back over the previous frame — which only works if the frame height is
+known exactly. Two rules keep it that way: every form is built with an explicit
+width (`min(terminal, 78)`), and no option label exceeds 45 characters (details
+live in the description above the list). A wrapped label used to make huh
+miscount the frame, so each `↓` press left the previous options on screen; both
+rules are enforced by tests, including a structural one that fails if a form is
+ever constructed without the width helper.
+
 ---
 
 ## Architecture
@@ -272,7 +287,7 @@ change for different reasons.
 
 ### Engineering highlights
 
-- **742 unit tests, 0 failures.** Hermetic by design: no Docker daemon, no
+- **786 unit tests, 0 failures.** Hermetic by design: no Docker daemon, no
   network, no TTY. `go test ./...` on a laptop and on a runner behave identically.
 - **Zip Slip hardened.** Archive entry names are validated *before a single byte
   is written*: `..` as **any** path component (not just leading), absolute paths,
@@ -314,7 +329,7 @@ Being explicit about the gaps is more useful than a wall of green checkmarks:
 ```bash
 git clone https://github.com/GentleBoyYC/mcbox
 cd mcbox
-go test ./...        # 742 tests, ~35s, no external services
+go test ./...        # 786 tests, ~35s, no external services
 gofmt -l . && go vet ./...
 ```
 

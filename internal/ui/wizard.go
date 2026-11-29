@@ -201,15 +201,20 @@ const (
 // Only two: this is a yes/no question about which side of the Great Firewall the
 // Docker registry and the plugin APIs are on, and a third "maybe" option would
 // just move the decision back to the operator without any more information.
+//
+// The labels are short on purpose (see forms.go): a long label wrapped inside
+// huh's inline renderer and made every arrow-key press leave the previous frame
+// on screen. The detail that used to live here — which prefix, which APIs — moved
+// into the field Description, where wrapping is handled.
 func cnOptions() []cnOption {
 	return []cnOption{
 		{
 			Key:   cnOptionEnabled,
-			Label: "China network — use a Docker Hub mirror and CN plugin mirrors (adds " + core.DefaultCNImagePrefix + "/ to the image)",
+			Label: "China Mainland (Mirror Accelerated)",
 		},
 		{
 			Key:   cnOptionDisabled,
-			Label: "International — pull from Docker Hub and the canonical APIs directly",
+			Label: "International (Official Docker Hub)",
 		},
 	}
 }
@@ -261,15 +266,23 @@ func (s *wizardSteps) askNetwork(ctx context.Context) error {
 	}
 
 	choice := suggestion
-	form := huh.NewForm(huh.NewGroup(
+	form := s.newForm(huh.NewGroup(
 		huh.NewNote().
 			Title("Network").
-			Description("Where mcbox should pull the server image and the plugin list from.\nIf you are on a mainland-China cloud node, the mirror avoids multi-minute Docker Hub stalls."),
+			Description(describeOptions(
+				"Where the server image and the plugin list come from.",
+				"",
+				"  China Mainland   image: "+core.DefaultCNImagePrefix+"/…   plugins: CN mirrors",
+				"  International    image: Docker Hub            plugins: official APIs",
+				"",
+				"Pick China Mainland on an Alibaba/Tencent Cloud node in mainland China;",
+				"the mirror avoids multi-minute Docker Hub stalls and pull timeouts.",
+			)),
 		huh.NewSelect[string]().
 			Title("Download source").
 			Options(cnHuhOptions()...).
 			Value(&choice),
-	)).WithShowHelp(true)
+	))
 
 	if err := s.runForm(ctx, form); err != nil {
 		return err
@@ -606,11 +619,16 @@ func kvLine(label, value string) string {
 
 // coreOptions returns the cores the wizard offers, Paper first because it is the
 // default and the best-supported choice.
+// coreOptions converts the supported cores into select options.
+//
+// Labels are short (forms.go) — the long "best performance, plugin support,
+// updates itself" tail wrapped in narrow terminals and broke huh's inline redraw.
+// That explanation moved into the field Description.
 func coreOptions() []huh.Option[string] {
 	return []huh.Option[string]{
-		huh.NewOption("Paper    best performance, plugin support, updates itself (recommended)", string(core.CorePaper)),
-		huh.NewOption("Purpur   Paper fork with extra gameplay settings", string(core.CorePurpur)),
-		huh.NewOption("Vanilla  unmodified Mojang server, no plugins", string(core.CoreVanilla)),
+		huh.NewOption("Paper (recommended)", string(core.CorePaper)),
+		huh.NewOption("Purpur (Paper fork)", string(core.CorePurpur)),
+		huh.NewOption("Vanilla (no plugins)", string(core.CoreVanilla)),
 	}
 }
 
@@ -691,11 +709,15 @@ type featureOption struct {
 // (USE_AIKAR_FLAGS is always emitted), so that entry is informational: turning it
 // off would require editing the generator, and pretending in the UI that it is
 // switchable would be a lie.
+//
+// Labels stay under maxOptionLabelLen (forms.go) so a MultiSelect never wraps: a
+// wrapped label is what made huh's inline redraw leave stale rows behind. The
+// explanation of what each one does lives in the field Description.
 var allFeatures = []featureOption{
-	{Key: FeatureOnlineMode, Label: "online-mode  require Mojang authentication (blocks cracked clients)"},
-	{Key: FeatureWhitelist, Label: "whitelist    only approved players may join"},
-	{Key: FeatureGeyser, Label: "geyser       Bedrock clients can join too (needs Paper or Purpur)", NeedsPluginCore: true},
-	{Key: FeatureAikar, Label: "aikar        anti-lag JVM flags — always on, shown for confirmation", Informational: true},
+	{Key: FeatureOnlineMode, Label: "Require Mojang auth (online-mode)"},
+	{Key: FeatureWhitelist, Label: "Whitelist (approved players only)"},
+	{Key: FeatureGeyser, Label: "Bedrock support (Geyser + Floodgate)", NeedsPluginCore: true},
+	{Key: FeatureAikar, Label: "Aikar flags (always applied)", Informational: true},
 }
 
 // defaultFeatures returns the features a fresh server starts with: Mojang
@@ -1212,13 +1234,19 @@ func (s *wizardSteps) runForm(ctx context.Context, form *huh.Form) error {
 // askCore is step 2: choose the core, then the Minecraft version.
 func (s *wizardSteps) askCore(ctx context.Context) error {
 	chosen := string(s.answers.Config.CoreType)
-	coreForm := huh.NewForm(huh.NewGroup(
+	coreForm := s.newForm(huh.NewGroup(
 		huh.NewSelect[string]().
 			Title("Server core").
-			Description("The implementation that runs your world. Paper is the safe default.").
+			Description(describeOptions(
+				"The implementation that runs your world.",
+				"",
+				"  Paper     best performance, plugin support, self-updating (safe default)",
+				"  Purpur    Paper fork with extra gameplay settings",
+				"  Vanilla   unmodified Mojang server, no plugins",
+			)).
 			Options(coreOptions()...).
 			Value(&chosen),
-	)).WithShowHelp(true)
+	))
 	if err := s.runForm(ctx, coreForm); err != nil {
 		return err
 	}
@@ -1240,7 +1268,7 @@ func (s *wizardSteps) askCore(ctx context.Context) error {
 	options := versionOptions(versions)
 	versionChoice := preselectVersion(versions, s.answers.Config.MCVersion)
 
-	versionForm := huh.NewForm(huh.NewGroup(
+	versionForm := s.newForm(huh.NewGroup(
 		huh.NewSelect[string]().
 			Title("Minecraft version").
 			Description(fmt.Sprintf("%d stable releases listed; pre-releases can be pinned later from the dashboard.",
@@ -1253,7 +1281,7 @@ func (s *wizardSteps) askCore(ctx context.Context) error {
 				}
 				return nil
 			}),
-	)).WithShowHelp(true)
+	))
 	if err := s.runForm(ctx, versionForm); err != nil {
 		return err
 	}
@@ -1282,13 +1310,20 @@ func (s *wizardSteps) askFeatures(ctx context.Context) error {
 		selected = append(selected, key)
 	}
 
-	form := huh.NewForm(huh.NewGroup(
+	form := s.newForm(huh.NewGroup(
 		huh.NewMultiSelect[string]().
 			Title("Features").
-			Description("Space toggles, enter confirms. Aikar's flags are always applied.").
+			Description(describeOptions(
+				"Space toggles, enter confirms.",
+				"",
+				"  online-mode   players must own Minecraft (blocks cracked clients)",
+				"  whitelist     only approved players may join",
+				"  geyser        phone/console clients join via Geyser + Floodgate",
+				"  aikar         anti-lag JVM flags — always applied, shown for confirmation",
+			)).
 			Options(featureOptions(coreType)...).
 			Value(&selected),
-	)).WithShowHelp(true)
+	))
 	if err := s.runForm(ctx, form); err != nil {
 		return err
 	}
@@ -1330,7 +1365,7 @@ func (s *wizardSteps) askWorldSource(ctx context.Context, source *string) error 
 			len(candidates), GlyphDot)
 	}
 
-	return s.runForm(ctx, huh.NewForm(huh.NewGroup(
+	return s.runForm(ctx, s.newForm(huh.NewGroup(
 		huh.NewSelect[string]().
 			Title("World").
 			Description(description).
@@ -1339,7 +1374,7 @@ func (s *wizardSteps) askWorldSource(ctx context.Context, source *string) error 
 				huh.NewOption("Import a local .zip archive", WorldSourceImport),
 			).
 			Value(source),
-	)).WithShowHelp(true))
+	)))
 }
 
 // resolveWorldChoice turns a source selection into answers, collecting and
@@ -1356,14 +1391,14 @@ func (s *wizardSteps) resolveWorldChoice(ctx context.Context, source string) err
 		}
 
 		zipPath := s.answers.WorldZipPath
-		pathForm := huh.NewForm(huh.NewGroup(
+		pathForm := s.newForm(huh.NewGroup(
 			huh.NewInput().
 				Title("World archive path").
 				Description(s.importDescription()).
 				Placeholder(filepath.Join(s.baseDir, "world.zip")).
 				Value(&zipPath).
 				Validate(validateWorldZipPath),
-		)).WithShowHelp(true)
+		))
 
 		err := s.runForm(ctx, pathForm)
 		switch {
@@ -1453,7 +1488,7 @@ func (s *wizardSteps) deploy(ctx context.Context) (*WizardResult, error) {
 		_ = docker.Close()
 	}()
 
-	if err := s.pullImage(ctx, docker); err != nil {
+	if err := s.pullImage(ctx, docker, cfg); err != nil {
 		return nil, err
 	}
 	fmt.Fprintln(s.out, Theme.Subtitle.Render(GlyphDot+" starting the container"))
@@ -1478,9 +1513,29 @@ func (s *wizardSteps) deploy(ctx context.Context) (*WizardResult, error) {
 
 // pullImage pulls the server image, reporting progress on a single rewritten line
 // so the wizard does not scroll the terminal away.
-func (s *wizardSteps) pullImage(ctx context.Context, docker *infra.DockerClient) error {
-	fmt.Fprintln(s.out, Theme.Subtitle.Render(GlyphDot+" pulling "+core.MinecraftImage))
-	err := docker.PullImage(ctx, core.MinecraftImage, func(progress infra.PullProgress) {
+// ErrImagePullFailed reports that the server image could not be pulled.
+//
+// It is a sentinel so the command layer maps it to a clean exit, and so the
+// wizard can keep the Docker daemon's raw text out of the final message when the
+// bilingual card above has already explained the cause and the fix. Repeating
+// `Get "https://registry-1.docker.io/v2/": dial tcp …: i/o timeout` after that
+// card adds noise, not information.
+var ErrImagePullFailed = errors.New("could not pull the server image")
+
+// pullImage pulls the image the generated compose file references.
+//
+// The reference is taken from the config, not from core.MinecraftImage: with CN
+// acceleration on, the compose file asks for `docker.1ms.run/itzg/…`, and pulling
+// the canonical Docker Hub reference instead would defeat the whole feature (and
+// then fail at `docker compose up` with an image that was never fetched).
+func (s *wizardSteps) pullImage(ctx context.Context, docker *infra.DockerClient, cfg core.ServerConfig) error {
+	image, err := cfg.ImageReference()
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintln(s.out, Theme.Subtitle.Render(GlyphDot+" pulling "+image))
+	pullErr := docker.PullImage(ctx, image, func(progress infra.PullProgress) {
 		if progress.Percent < 0 {
 			s.hud.render(fmt.Sprintf("%s %s", GlyphDot, progress.Status))
 			return
@@ -1489,10 +1544,45 @@ func (s *wizardSteps) pullImage(ctx context.Context, docker *infra.DockerClient)
 			ProgressBar(progress.Percent, ProgressBarWidth)))
 	})
 	s.hud.finish()
-	if err != nil {
-		return fmt.Errorf("pulling %s: %w", core.MinecraftImage, err)
+	if pullErr != nil {
+		return s.explainPullFailure(pullErr, image, cfg.EnableCNMirror)
 	}
 	return nil
+}
+
+// explainPullFailure prints the diagnosis for a failed pull and returns the error
+// the command layer will see.
+//
+// A network failure is the case that matters: the daemon reports a bare
+// `i/o timeout`, which is accurate and completely unactionable, and the operator
+// is very often on a Chinese cloud host where Docker Hub is simply unreachable.
+// core.DiagnosePullFailure attaches a bilingual mirror-acceleration guide in that
+// case, and it is rendered as a card here so the raw daemon text is never the only
+// thing on screen.
+func (s *wizardSteps) explainPullFailure(pullErr error, image string, cnMode bool) error {
+	diagnoses, guide := core.DiagnosePullFailure(pullErr, core.PullFailureOptions{
+		Image:    image,
+		CNMirror: cnMode,
+	})
+
+	var b strings.Builder
+	b.WriteString(Card("Image pull failed",
+		fmt.Sprintf("%s could not pull %s", GlyphCross, image)))
+	for _, diagnosis := range diagnoses {
+		b.WriteString("\n")
+		b.WriteString(wizardDiagnosisCard(diagnosis))
+	}
+	fmt.Fprintln(s.out, b.String())
+
+	if guide != "" {
+		// The card already carries the guide as ActionableFix; the sentinel keeps
+		// the daemon's raw wording out of the one line main() prints at the end.
+		return fmt.Errorf("%w: the registry is unreachable from this host "+
+			"(mirror guidance above)", ErrImagePullFailed)
+	}
+	// Not a network problem (a bad tag, a private image): the daemon's message is
+	// the actionable part, so keep it in the chain.
+	return fmt.Errorf("pulling %s: %w", image, pullErr)
 }
 
 // watchStartup follows the container's log for up to wizardHealthWindow and

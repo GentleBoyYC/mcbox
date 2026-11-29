@@ -61,6 +61,33 @@ jobs:
       - name: go build
         run: go build ./...
 
+  race:
+    # The race detector needs cgo and a C toolchain, which a Windows dev box often
+    # lacks — so this cannot be part of the local `go test ./...` habit and has to
+    # live here. It used to run only in release.yml, which meant a data race could
+    # sit on main until someone cut a tag.
+    name: race detector
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.0"
+          cache: true
+
+      - name: Prove the race detector is available
+        # If this ever stops being true the job below would silently degrade into a
+        # plain test run, so assert it explicitly.
+        run: |
+          go env CGO_ENABLED
+          gcc --version | head -1
+
+      - name: go test -race
+        # -count=1 defeats the result cache, so a changed binary is actually re-run
+        # under the detector rather than reporting a cached pass.
+        run: go test -race ./... -count=1
+
   cross-compile:
     name: cross-compile (${{ matrix.goarch }})
     runs-on: ubuntu-latest
