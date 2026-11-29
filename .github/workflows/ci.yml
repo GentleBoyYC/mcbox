@@ -36,6 +36,14 @@ jobs:
       - name: gofmt
         # `gofmt -l` exits 0 even when it lists files, so the list itself is the
         # assertion: any output means the check fails.
+        #
+        # The formatter is version-sensitive. gofmt 1.23 and gofmt 1.24+ indent
+        # `return T{...}, fmt.Errorf(...)` differently, so a file can be clean on
+        # a developer's newer toolchain and fail here on the pinned one. That is
+        # why the matrix below pins 1.23.0 and this step runs on every leg: if a
+        # future change reintroduces one of those constructs, the 1.23 leg
+        # catches it. The fix is to avoid the construct, not to skip the check.
+        shell: bash
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then

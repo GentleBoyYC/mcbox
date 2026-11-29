@@ -118,6 +118,12 @@ func NewPublicIPProber() *PublicIPProber {
 	}
 }
 
+// probeAnswer is one probe's result.
+type probeAnswer struct {
+	ip     string
+	source string
+}
+
 // Lookup resolves the public IP and falls back to fallback on total failure.
 //
 // It returns a result and an error; when the error is non-nil the result still
@@ -127,8 +133,10 @@ func NewPublicIPProber() *PublicIPProber {
 // would be a worse user experience than showing a private address with a caveat.
 func (p *PublicIPProber) Lookup(ctx context.Context, fallback string) (PublicIPResult, error) {
 	if p == nil || len(p.Sources) == 0 {
-		return PublicIPResult{IP: fallback, FallbackReason: "no probe sources configured"},
-			fmt.Errorf("resolving public IP: %w", ErrNoPublicIP)
+		return PublicIPResult{
+			IP:             fallback,
+			FallbackReason: "no probe sources configured",
+		}, fmt.Errorf("resolving public IP: %w", ErrNoPublicIP)
 	}
 
 	timeout := p.Timeout
@@ -143,14 +151,9 @@ func (p *PublicIPProber) Lookup(ctx context.Context, fallback string) (PublicIPR
 		client = &http.Client{}
 	}
 
-	type answer struct {
-		ip     string
-		source string
-	}
-
 	// Buffered so that a probe finishing after the winner is chosen does not
 	// block forever on send.
-	results := make(chan answer, len(p.Sources))
+	results := make(chan probeAnswer, len(p.Sources))
 	var wg sync.WaitGroup
 
 	for _, src := range p.Sources {
@@ -165,7 +168,7 @@ func (p *PublicIPProber) Lookup(ctx context.Context, fallback string) (PublicIPR
 				return
 			}
 			select {
-			case results <- answer{ip: ip, source: s.Name}:
+			case results <- probeAnswer{ip: ip, source: s.Name}:
 			case <-probeCtx.Done():
 			}
 		}(src)
@@ -178,16 +181,24 @@ func (p *PublicIPProber) Lookup(ctx context.Context, fallback string) (PublicIPR
 		close(results)
 	}()
 
+	return p.awaitAnswer(probeCtx, results, fallback, timeout)
+}
+
+// awaitAnswer waits for the first usable probe answer, the exhaustion of every
+// probe, or the deadline. It is factored out of Lookup so that the success,
+// failure and timeout paths are three short statements each rather than a deeply
+// indented select.
+func (p *PublicIPProber) awaitAnswer(
+	probeCtx context.Context,
+	results <-chan probeAnswer,
+	fallback string,
+	timeout time.Duration,
+) (PublicIPResult, error) {
 	for {
 		select {
 		case got, ok := <-results:
 			if !ok {
-				// Every probe has finished without a usable answer.
-				return PublicIPResult{
-					IP:             fallback,
-					FallbackReason: "every public IP probe failed or timed out",
-				}, fmt.Errorf("resolving public IP: %w (tried %d sources within %s)",
-					ErrNoPublicIP, len(p.Sources), timeout)
+				return p.exhausted(fallback, timeout)
 			}
 			if got.ip == fallback && fallback != "" {
 				// The probe echoed the address we already have; not a public IP.
@@ -195,12 +206,36 @@ func (p *PublicIPProber) Lookup(ctx context.Context, fallback string) (PublicIPR
 			}
 			return PublicIPResult{IP: got.ip, Public: true, Source: got.source}, nil
 		case <-probeCtx.Done():
-			return PublicIPResult{
-				IP:             fallback,
-				FallbackReason: fmt.Sprintf("no probe answered within %s", timeout),
-			}, fmt.Errorf("resolving public IP: %w after %s", ErrNoPublicIP, timeout)
+			return p.deadlineExceeded(fallback, timeout)
 		}
 	}
+}
+
+// exhausted is the "every probe failed" outcome.
+//
+// The result is built in a variable rather than returned as a composite literal
+// beside the error. `return T{...}, fmt.Errorf(...)` is indented differently by
+// gofmt 1.23 and gofmt 1.24+, so that shape made the same file fail `gofmt -l` on
+// CI's pinned toolchain while passing locally. Avoiding the construct is better
+// than pinning a formatter version.
+func (p *PublicIPProber) exhausted(fallback string, timeout time.Duration) (PublicIPResult, error) {
+	result := PublicIPResult{
+		IP:             fallback,
+		FallbackReason: "every public IP probe failed or timed out",
+	}
+	err := fmt.Errorf("resolving public IP: %w (tried %d sources within %s)",
+		ErrNoPublicIP, len(p.Sources), timeout)
+	return result, err
+}
+
+// deadlineExceeded is the "no probe answered in time" outcome.
+func (p *PublicIPProber) deadlineExceeded(fallback string, timeout time.Duration) (PublicIPResult, error) {
+	result := PublicIPResult{
+		IP:             fallback,
+		FallbackReason: fmt.Sprintf("no probe answered within %s", timeout),
+	}
+	err := fmt.Errorf("resolving public IP: %w after %s", ErrNoPublicIP, timeout)
+	return result, err
 }
 
 // fetchPublicIP performs one probe and validates the answer.
@@ -256,10 +291,7 @@ func ParsePublicIPResponse(body string) (string, error) {
 
 	// Slow path: scan whitespace- and punctuation-separated tokens for the first
 	// token that parses as a public IP. This handles the labelled formats.
-	for _, token := range strings.FieldsFunc(trimmed, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r' ||
-			r == ':' || r == '=' || r == ',' || r == '>' || r == '"' || r == '\''
-	}) {
+	for _, token := range strings.FieldsFunc(trimmed, isPublicIPSplitRune) {
 		if len(token) > maxPublicIPLength {
 			continue
 		}
@@ -272,6 +304,15 @@ func ParsePublicIPResponse(body string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%q does not contain a public IP address", truncateForError(body))
+}
+
+// isPublicIPSplitRune reports whether r separates tokens in a probe response.
+func isPublicIPSplitRune(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\r', ':', '=', ',', '>', '"', '\'':
+		return true
+	}
+	return false
 }
 
 // isPublicIP rejects addresses that would be useless to a player: loopback,
