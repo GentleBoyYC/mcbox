@@ -1,11 +1,15 @@
 name: diag
 
-# TEMPORARY diagnostic workflow. Delete once the CI failure is fixed.
+# TEMPORARY diagnostic workflow. Delete once the release is published.
 #
 # Why it exists: the maintainer's network cannot download Actions log archives
 # (the Azure Blob endpoint returns EOF), so the normal job log is unreadable.
-# This workflow surfaces the failure through *annotations*, which use a different
-# endpoint that does work, and through the job conclusion.
+# This workflow surfaces results through annotations instead, which use a
+# different endpoint that does work.
+#
+# Its job right now: prove that `go test -race` is green on Linux, including the
+# symlink test that failed before commit 28b29b9 and any data race that can only
+# be seen with the race detector enabled.
 
 on:
   workflow_dispatch:
@@ -14,7 +18,8 @@ permissions:
   contents: read
 
 jobs:
-  diag:
+  race:
+    name: race detector
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,23 +29,44 @@ jobs:
           go-version: "1.23.0"
           cache: true
 
-      - name: Environment
+      - name: Confirm the race detector is actually available
+        # -race needs cgo and a C toolchain. If this ever stops being true the
+        # whole verification below would silently degrade, so assert it.
         run: |
-          go version
-          go env GOOS GOARCH CGO_ENABLED
-          nproc
-          free -m | head -2
+          go env CGO_ENABLED
+          echo "--- gcc ---"
+          gcc --version | head -1
+          echo "--- race build check ---"
+          cat > /tmp/racecheck.go <<'EOF'
+          package main
+          import "fmt"
+          func main() { fmt.Println("ok") }
+          EOF
+          cd /tmp && go mod init racecheck >/dev/null 2>&1
+          CGO_ENABLED=1 go build -race -o /tmp/racecheck . && echo "race detector available"
+          /tmp/racecheck
 
-      - name: Run tests, annotate every failure
-        # Every failure is emitted as a ::error:: annotation, which IS reachable
-        # through the annotations API even when the log archive is not.
+      - name: go test -race (package results)
         run: |
           set +e
-          go test ./... -count=1 -v > /tmp/test.log 2>&1
+          go test -race ./... -count=1 -v > /tmp/race.log 2>&1
           rc=$?
-          echo "go test exit code: ${rc}"
+          echo "go test -race exit code: ${rc}"
 
-          # Collapse a multi-line failure block into one annotation per test.
+          echo "===== package results ====="
+          grep -E "^(ok|FAIL|---)\s" /tmp/race.log | grep -vE "PASS:" | head -60
+
+          echo "===== count ====="
+          echo "PASS tests: $(grep -c '^--- PASS' /tmp/race.log || true)"
+          echo "FAIL tests: $(grep -c '^--- FAIL' /tmp/race.log || true)"
+          echo "SKIP tests: $(grep -c '^--- SKIP' /tmp/race.log || true)"
+          echo "DATA RACE reports: $(grep -c 'DATA RACE' /tmp/race.log || true)"
+
+          exit $rc
+
+      - name: Annotate every failing test
+        if: always()
+        run: |
           awk '
             /^--- FAIL/ { infail=1; buf=$0; next }
             infail && /^(=== RUN|--- PASS|--- SKIP|ok |FAIL|PASS)/ {
@@ -55,24 +81,46 @@ jobs:
                 print "::error title=TEST FAILED::" buf
               }
             }
-          ' /tmp/test.log
+          ' /tmp/race.log
 
-          # Also annotate the package-level result lines.
-          grep -E "^(FAIL|ok)\s" /tmp/test.log | while read -r line; do
-            echo "::warning title=package result::${line}"
-          done
-
-          # And a compact list of failures for the annotation summary.
-          grep -c "^--- FAIL" /tmp/test.log | xargs -I{} echo "failing test count: {}"
-
-          exit $rc
-
-      - name: Skips and environment
+      - name: Annotate every data race
         if: always()
         run: |
-          echo "===== SKIPPED ====="
-          grep -A2 "^--- SKIP" /tmp/test.log || echo "(none)"
-          echo "===== /proc/meminfo ====="
+          # One annotation per race report, with the goroutine stacks that matter.
+          awk '
+            /^WARNING: DATA RACE/ { inrace=1; n++; buf="race " n ": " $0; next }
+            inrace && /^==================$/ {
+              gsub(/%/, "%25", buf); gsub(/\r/, "", buf); gsub(/\n/, "%0A", buf)
+              print "::error title=DATA RACE::" buf
+              inrace=0
+            }
+            inrace { buf = buf "%0A" $0 }
+          ' /tmp/race.log
+          if grep -q "WARNING: DATA RACE" /tmp/race.log; then
+            echo "::error title=DATA RACE::the race detector reported a data race; see the annotation(s) above"
+          else
+            echo "no data races detected"
+          fi
+
+      - name: Prove the previously-failing symlink test now passes
+        if: always()
+        run: |
+          line="$(grep -E '^--- (PASS|SKIP|FAIL): TestWalkFilesDoesNotFollowSymlinks' /tmp/race.log || true)"
+          if [ -z "$line" ]; then
+            echo "::error title=SYMLINK TEST MISSING::TestWalkFilesDoesNotFollowSymlinks did not run under -race"
+            exit 1
+          fi
+          echo "result line: ${line}"
+          case "$line" in
+            "--- PASS"*) echo "::notice title=SYMLINK TEST::passes under -race (no longer skipped on Linux)" ;;
+            "--- SKIP"*) echo "::error title=SYMLINK TEST::still skipped on Linux — the fix is not being exercised"; exit 1 ;;
+            *)           echo "::error title=SYMLINK TEST::${line}"; exit 1 ;;
+          esac
+
+      - name: Environment snapshot
+        if: always()
+        run: |
+          go version
+          nproc
+          free -m | head -2
           head -3 /proc/meminfo
-          echo "===== port 25565 state ====="
-          (ss -ltn 2>/dev/null | head -5) || true
