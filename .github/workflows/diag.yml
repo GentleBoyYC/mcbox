@@ -1,10 +1,11 @@
 name: diag
 
-# Temporary diagnostic workflow: prints exactly which test fails on Linux, with
-# full output, so the failure can be triaged without access to the archived logs
-# (the log download endpoint is unreachable from the maintainer's network).
+# TEMPORARY diagnostic workflow. Delete once the CI failure is fixed.
 #
-# Delete this file once the CI failure is fixed.
+# Why it exists: the maintainer's network cannot download Actions log archives
+# (the Azure Blob endpoint returns EOF), so the normal job log is unreadable.
+# This workflow surfaces the failure through *annotations*, which use a different
+# endpoint that does work, and through the job conclusion.
 
 on:
   workflow_dispatch:
@@ -27,42 +28,51 @@ jobs:
         run: |
           go version
           go env GOOS GOARCH CGO_ENABLED
-          uname -a
           nproc
-          free -m
+          free -m | head -2
 
-      - name: Test with full output
-        # `|| true` keeps the job alive so the summary step always runs.
+      - name: Run tests, annotate every failure
+        # Every failure is emitted as a ::error:: annotation, which IS reachable
+        # through the annotations API even when the log archive is not.
         run: |
           set +e
           go test ./... -count=1 -v > /tmp/test.log 2>&1
-          echo "exit=$?" >> /tmp/test.log
-          grep -E "^(--- FAIL|--- SKIP|FAIL|ok |exit=)" /tmp/test.log | head -80 || true
+          rc=$?
+          echo "go test exit code: ${rc}"
 
-      - name: Failure detail
+          # Collapse a multi-line failure block into one annotation per test.
+          awk '
+            /^--- FAIL/ { infail=1; buf=$0; next }
+            infail && /^(=== RUN|--- PASS|--- SKIP|ok |FAIL|PASS)/ {
+              gsub(/%/, "%25", buf); gsub(/\r/, "", buf); gsub(/\n/, "%0A", buf)
+              print "::error title=TEST FAILED::" buf
+              infail=0
+            }
+            infail { buf = buf "%0A" $0 }
+            END {
+              if (infail) {
+                gsub(/%/, "%25", buf); gsub(/\r/, "", buf)
+                print "::error title=TEST FAILED::" buf
+              }
+            }
+          ' /tmp/test.log
+
+          # Also annotate the package-level result lines.
+          grep -E "^(FAIL|ok)\s" /tmp/test.log | while read -r line; do
+            echo "::warning title=package result::${line}"
+          done
+
+          # And a compact list of failures for the annotation summary.
+          grep -c "^--- FAIL" /tmp/test.log | xargs -I{} echo "failing test count: {}"
+
+          exit $rc
+
+      - name: Skips and environment
         if: always()
         run: |
-          echo "===== FAILING TESTS AND THEIR CONTEXT ====="
-          grep -n -B2 -A25 "^--- FAIL" /tmp/test.log | head -300 || echo "(no --- FAIL lines)"
-
-      - name: Skips
-        if: always()
-        run: |
-          echo "===== SKIPPED TESTS ====="
-          grep -n -A3 "^--- SKIP" /tmp/test.log | head -100 || echo "(none)"
-
-      - name: Which package failed
-        if: always()
-        run: |
-          echo "===== PACKAGE RESULTS ====="
-          grep -E "^(ok|FAIL|---)" /tmp/test.log | grep -vE "PASS:" | head -40 || true
-
-      - name: Environment-sensitive probes
-        if: always()
-        run: |
-          echo "===== can the runner bind 25565? ====="
-          (command -v ss && ss -ltnp | head -5) || echo "no ss"
-          echo "===== is /proc/meminfo present? ====="
-          head -3 /proc/meminfo || echo "no meminfo"
-          echo "===== docker socket? ====="
-          ls -l /var/run/docker.sock 2>/dev/null || echo "no docker socket (expected)"
+          echo "===== SKIPPED ====="
+          grep -A2 "^--- SKIP" /tmp/test.log || echo "(none)"
+          echo "===== /proc/meminfo ====="
+          head -3 /proc/meminfo
+          echo "===== port 25565 state ====="
+          (ss -ltn 2>/dev/null | head -5) || true
