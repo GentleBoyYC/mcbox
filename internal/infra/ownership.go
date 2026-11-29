@@ -57,6 +57,13 @@ func AlignOwnership(root string, uid, gid int) error {
 			dirs = append(dirs, path)
 			return nil
 		}
+		// Never chown through a symlink: os.Chown follows links, so a link planted
+		// inside ./data that points at /etc could hand a container user ownership
+		// of a path outside the tree. Archive extraction already rejects links,
+		// but a world restored from a hand-made backup could still carry one.
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
 		return chownIfSupported(path, uid, gid)
 	})
 	if walkErr != nil {
@@ -91,18 +98,40 @@ func EnsureDir(dir string, mode os.FileMode) (created bool, err error) {
 	return true, nil
 }
 
-// DirSizeBytes reports the total size of the regular files under root. Symlinks
-// are not followed, so an archive extraction cannot be tricked into reporting
-// (or reading) something outside the tree.
+// DirSizeBytes reports the total size of the regular files under root.
+//
+// Symbolic links are skipped entirely, for two reasons:
+//
+//  1. Correctness. `DirEntry.Info()` returns the Lstat of the entry, so a symlink
+//     contributes the length of its target *path*, not the size of anything the
+//     tree actually contains. Counting it inflates the reported world size and,
+//     worse, inflates the decompression-bomb quota that ImportWorldZip checks
+//     against this figure.
+//  2. Safety. A link pointing outside the tree must never contribute to a total
+//     that a caller uses to decide whether an archive is too large.
+//
+// This matches walkFiles, which does not traverse links either: the size of a
+// tree and the set of files a walk visits must agree, or the quota check silently
+// disagrees with the extraction it is guarding.
 func DirSizeBytes(root string) (int64, error) {
 	var total int64
 	err := walkFiles(root, func(_ string, entry fs.DirEntry) error {
 		if entry.IsDir() {
 			return nil
 		}
+		// A symlink is reported by ReadDir with Type()&ModeSymlink set; skip it
+		// before asking for Info(), which would return the link's own Lstat size.
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
 		info, err := entry.Info()
 		if err != nil {
 			return fmt.Errorf("inspecting %s: %w", entry.Name(), err)
+		}
+		if !info.Mode().IsRegular() {
+			// Sockets, devices, FIFOs and other non-regular entries have no
+			// meaningful "size" for this purpose.
+			return nil
 		}
 		total += info.Size()
 		return nil
